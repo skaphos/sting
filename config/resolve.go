@@ -18,8 +18,8 @@ import (
 // values are concatenated into a GitHub commit-search query (see
 // ghclient.buildSearchQuery) so an attacker cannot inject an extra qualifier —
 // e.g. an author of "victim author:attacker" would otherwise silently retarget
-// the search. GitLab values are not validated here because the GitLab client
-// URL-encodes every value, making structural injection impossible.
+// the search. GitLab namespace/project paths are validated separately (see
+// validateGitLabPath); the GitLab author is URL-encoded by the client.
 var (
 	ghLoginRe    = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 	ghRepoNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -101,9 +101,15 @@ func (cfg Config) Resolve(req Request, now time.Time) (model.Query, error) {
 
 	// GitHub author/org/repo values become bare tokens in a commit-search query,
 	// so reject anything that could break out of a qualifier before it reaches
-	// the client. GitLab is not validated here (its client URL-encodes values).
-	if provider == model.ProviderGitHub {
+	// the client. GitLab group and project paths end up in API URL paths, so
+	// they are checked per segment instead.
+	switch provider {
+	case model.ProviderGitHub:
 		if err := validateGitHubIdentifiers(req.Author, org, repos); err != nil {
+			return model.Query{}, err
+		}
+	case model.ProviderGitLab:
+		if err := validateGitLabIdentifiers(org, repos); err != nil {
 			return model.Query{}, err
 		}
 	}
@@ -211,5 +217,7 @@ func validGitHubRepo(repo string) bool {
 	if !ok {
 		return false
 	}
-	return ghLoginRe.MatchString(owner) && ghRepoNameRe.MatchString(name)
+	// "." and "..": valid by charset but resolved by URL path cleaning, so they
+	// would redirect the /repos/{owner}/{name} API request.
+	return ghLoginRe.MatchString(owner) && ghRepoNameRe.MatchString(name) && !dotSegment(name)
 }
