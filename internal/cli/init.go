@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/skaphos/sting/internal/credentials"
@@ -269,10 +270,13 @@ func selectedConfigPath() string {
 	if configFile != "" {
 		return configFile
 	}
-	if path := v.ConfigFileUsed(); path != "" {
+	dirs := configSearchDirs()
+	// Only rewrite a discovered file when it lives in one of the standard user
+	// config locations; never a config.yaml that merely sits in the working
+	// directory or anywhere else sting did not choose.
+	if path := v.ConfigFileUsed(); path != "" && slices.Contains(dirs, filepath.Dir(path)) {
 		return path
 	}
-	dirs := configSearchDirs()
 	if len(dirs) == 0 {
 		return ""
 	}

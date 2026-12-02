@@ -27,6 +27,10 @@ var (
 	v             = viper.New()
 	configFile    string
 	configReadErr error
+	// configReadPath names the file behind configReadErr so the failure can
+	// point at it without echoing the parser's message, which may quote file
+	// contents such as a token.
+	configReadPath string
 )
 
 var rootCmd = &cobra.Command{
@@ -46,7 +50,7 @@ func init() {
 	cobra.OnInitialize(initConfig)
 
 	pf := rootCmd.PersistentFlags()
-	pf.StringVar(&configFile, "config", "", "config file (default: search XDG/HOME for sting/config.yaml)")
+	pf.StringVar(&configFile, "config", "", "config file (default: search XDG/HOME for sting/config.yaml; never the working directory)")
 	pf.String("token", "", "GitHub personal access token (overrides config/env)")
 	pf.String("base-url", "", "GitHub Enterprise API base URL")
 	pf.String("gitlab-token", "", "GitLab personal access token (overrides config/env)")
@@ -85,7 +89,7 @@ func bindPersistentFlags(vp *viper.Viper) {
 // initConfig seeds defaults, wires environment overrides, and reads the config
 // file. It runs after flag parsing via cobra.OnInitialize.
 func initConfig() {
-	configReadErr = nil
+	configReadErr, configReadPath = nil, ""
 	for key, val := range config.Defaults() {
 		v.SetDefault(key, val)
 	}
@@ -106,13 +110,26 @@ func initConfig() {
 
 	if err := v.ReadInConfig(); err != nil && !configMissing(err) {
 		// A missing config file is fine (sting works from defaults/env/flags). A
-		// real parse error is recorded rather than aborting startup, because the
-		// commands disagree about how to treat it: query and activity continue
-		// from defaults, while the PR workflows and `sting mcp` refuse to run on
-		// defaults they cannot confirm. See loadConfig and loadPRConfig.
+		// file that exists but cannot be read is recorded rather than aborting
+		// startup, so commands that never contact a provider (version, install,
+		// init, auth) still run. Every command that sends a credential refuses
+		// to continue (see configError): falling back to defaults would send a
+		// token meant for an enterprise base_url to the public default host.
 		configReadErr = err
-		fmt.Fprintln(os.Stderr, "sting: warning: configuration could not be read; check file syntax and access. query and activity continue from defaults; prs, inbox, and mcp fail until it is fixed")
+		configReadPath = v.ConfigFileUsed()
+		fmt.Fprintf(os.Stderr, "sting: warning: config file %s could not be read; check file syntax and access. Commands that contact GitHub or GitLab fail until it is fixed\n", configReadPath)
 	}
+}
+
+// configError is the fail-closed gate for commands that send credentials: a
+// config file that exists but could not be read or parsed is fatal. The
+// parser's message is deliberately not included because it can quote the
+// offending line, which may hold a token.
+func configError() error {
+	if configReadErr == nil {
+		return nil
+	}
+	return fmt.Errorf("read config %s: check file syntax and access", configReadPath)
 }
 
 // configMissing reports whether err is "no config file found" from
@@ -129,23 +146,33 @@ func configMissing(err error) bool {
 
 // configSearchDirs returns the directories searched for config.yaml, most
 // specific first.
+//
+// The working directory is deliberately never searched, and relative entries
+// are dropped (a relative XDG_CONFIG_HOME is invalid per the XDG spec and
+// would resolve against it). `sting mcp` is launched by agent runtimes with a
+// project checkout as its working directory and STING_TOKEN in its
+// environment, so a config.yaml committed to that project could otherwise set
+// base_url and receive the token. An explicit --config may still name any
+// path.
 func configSearchDirs() []string {
 	var dirs []string
-	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" && filepath.IsAbs(xdg) {
 		dirs = append(dirs, filepath.Join(xdg, "sting"))
 	}
-	if home, err := os.UserHomeDir(); err == nil {
+	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
 		dirs = append(dirs,
 			filepath.Join(home, ".config", "sting"),
 			filepath.Join(home, ".sting"),
 		)
 	}
-	dirs = append(dirs, ".")
 	return dirs
 }
 
 // loadConfig unmarshals the resolved viper state into a validated Config.
 func loadConfig() (config.Config, error) {
+	if err := configError(); err != nil {
+		return config.Config{}, err
+	}
 	var cfg config.Config
 	if err := v.Unmarshal(&cfg); err != nil {
 		return config.Config{}, fmt.Errorf("decode config: %w", err)

@@ -17,6 +17,7 @@ import (
 
 	"github.com/skaphos/sting/internal/activity"
 	"github.com/skaphos/sting/internal/apibudget"
+	"github.com/skaphos/sting/internal/baseurl"
 	"github.com/skaphos/sting/internal/patch"
 	"github.com/skaphos/sting/model"
 	"golang.org/x/sync/errgroup"
@@ -68,6 +69,11 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = defaultBaseURL
+	}
+	// The token rides on every request, so refuse cleartext http to anything
+	// but a loopback host (see internal/baseurl).
+	if err := baseurl.Check("gitlab_base_url", baseURL); err != nil {
+		return nil, fmt.Errorf("configure gitlab URL: %w", err)
 	}
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil {

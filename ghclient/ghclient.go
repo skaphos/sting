@@ -16,6 +16,7 @@ import (
 	"github.com/google/go-github/v93/github"
 	"github.com/skaphos/sting/internal/activity"
 	"github.com/skaphos/sting/internal/apibudget"
+	"github.com/skaphos/sting/internal/baseurl"
 	"github.com/skaphos/sting/internal/patch"
 	"github.com/skaphos/sting/model"
 	"golang.org/x/sync/errgroup"
@@ -145,6 +146,12 @@ type Client struct {
 // WithRequestBudget installs a transport that everything else must be layered
 // on top of.
 func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
+	// Checked here as well as in config.Validate because this package is public
+	// and not every caller validates a Config first: the token must never be
+	// attached to a cleartext request to a remote host.
+	if err := baseurl.Check("base_url", baseURL); err != nil {
+		return nil, fmt.Errorf("configure GitHub client: %w", err)
+	}
 	c := &Client{concurrency: defaultConcurrency, token: token, baseURL: baseURL}
 	for _, opt := range opts {
 		if opt != nil {
