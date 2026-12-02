@@ -553,7 +553,10 @@ but subject to the indexing caveats above.
 ### Time window
 
 `--window` accepts `7d`, `2w`, `48h`, `30m`, etc. `--since`/`--until` accept
-`YYYY-MM-DD` or RFC3339. `--since` overrides `--window`; `--until` defaults to now.
+`YYYY-MM-DD` (interpreted in UTC) or RFC3339. A date-only `--since` is the start of that UTC day and a
+date-only `--until` covers that whole UTC day (through 23:59:59), so
+`--since 2026-05-01 --until 2026-05-15` includes all of May 15. A value with an explicit time is
+used exactly as given. `--since` overrides `--window`; `--until` defaults to now.
 
 ## Pull request activity
 
