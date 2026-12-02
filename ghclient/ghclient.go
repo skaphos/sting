@@ -276,6 +276,12 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 		if errors.Is(err, apibudget.ErrBudgetExceeded) {
 			res.Disclosures = append(res.Disclosures,
 				activity.BudgetBounded(res.Cost.Consumed, res.Cost.Ceiling))
+			// Discovery spent the whole ceiling, so enrichment never ran:
+			// say so, or the missing detail reads as zero-line commits.
+			if needsDetail(q) && len(commits) > 0 {
+				res.Disclosures = append(res.Disclosures,
+					activity.CommitDetailPartial(0, len(commits)))
+			}
 			return res, nil
 		}
 		return res, err
@@ -292,9 +298,16 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 	// detail could be fetched. The result is now returned alongside the error,
 	// with Truncated set to signal that it is incomplete, so a caller can use
 	// the partial evidence instead of throwing it away.
-	var enrichErr error
+	//
+	// Under a request ceiling, enrichment covers only the commits the remaining
+	// budget can pay for, taken in result order; an enrichment-partial
+	// disclosure then states how many of them carry complete detail.
+	var (
+		enrichErr error
+		enriched  int
+	)
 	if needsDetail(q) {
-		enrichErr = c.enrichDetails(ctx, commits, q)
+		enriched, enrichErr = c.enrichDetails(ctx, commits, q)
 		if enrichErr != nil {
 			truncated = true
 		}
@@ -318,7 +331,8 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 	}
 	if errors.Is(enrichErr, apibudget.ErrBudgetExceeded) {
 		res.Disclosures = append(res.Disclosures,
-			activity.BudgetBounded(res.Cost.Consumed, res.Cost.Ceiling))
+			activity.BudgetBounded(res.Cost.Consumed, res.Cost.Ceiling),
+			activity.CommitDetailPartial(enriched, len(commits)))
 		return res, nil
 	}
 	return res, enrichErr
@@ -705,59 +719,120 @@ func remainingQuery(q model.Query, have int) model.Query {
 	return q
 }
 
-// enrichDetails fills each commit's stats/files/diffs concurrently, bounded by
-// c.concurrency. Each worker writes only its own slice element, so the result
-// order is unchanged. The first failure cancels the shared context and aborts
-// the whole scan, matching the prior sequential behavior — a rate limit or auth
-// error is fatal, not something to skip per commit.
-func (c *Client) enrichDetails(ctx context.Context, commits []model.Commit, q model.Query) error {
-	g, ctx := errgroup.WithContext(ctx)
+// enrichDetails fills commit stats/files/diffs and reports how many commits
+// received their complete detail. Those commits are always a prefix of commits
+// in result order.
+//
+// It checks the request budget before dispatch rather than letting the
+// transport refuse requests mid-fan-out: only the first min(len(commits),
+// remaining) commits are enriched, so which commits carry detail is decided by
+// their position in the result, never by which concurrent request lost a race
+// for the last unit of capacity. Each of those commits costs exactly one
+// request for its first detail page, so that batch is always fully paid for.
+// Under a ceiling, the extra file pages a large commit needs are then fetched
+// in result order with a check before each one, because concurrent paginating
+// workers would race for capacity and make the retained evidence
+// nondeterministic. A stop there keeps the pages already fetched.
+//
+// When the ceiling leaves commits without complete detail it returns
+// apibudget.ErrBudgetExceeded alongside the count. Any other failure cancels
+// the fan-out and is returned as is — a rate limit or auth error is fatal, not
+// something to skip per commit. Each worker writes only its own slice element,
+// so the result order is unchanged.
+func (c *Client) enrichDetails(ctx context.Context, commits []model.Commit, q model.Query) (int, error) {
+	remaining := c.budgetRemaining()
+	capped := remaining != math.MaxInt
+	n := min(len(commits), remaining)
+	states := make([]detailState, n)
+
+	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(c.concurrency)
-	for i := range commits {
-		cm := &commits[i]
+	for i := range n {
 		g.Go(func() error {
-			owner, repo, ok := splitRepo(cm.Repo)
-			if !ok {
-				return fmt.Errorf("invalid repo %q", cm.Repo)
-			}
-			return c.fillDetails(ctx, owner, repo, cm, q)
+			// Uncapped, a worker follows every page itself; capped, it takes
+			// only the first page, which the pre-check has already paid for.
+			return c.fetchDetails(gctx, &commits[i], q, &states[i], capped, false)
 		})
 	}
-	return g.Wait()
+	if err := g.Wait(); err != nil {
+		return 0, err
+	}
+
+	for i := range n {
+		if states[i].next == 0 {
+			continue
+		}
+		if err := c.fetchDetails(ctx, &commits[i], q, &states[i], false, true); err != nil {
+			return i, err
+		}
+	}
+	if n < len(commits) {
+		return n, apibudget.ErrBudgetExceeded
+	}
+	return n, nil
 }
 
-func (c *Client) fillDetails(ctx context.Context, owner, repo string, cm *model.Commit, q model.Query) error {
-	opts := &github.ListOptions{PerPage: c.perPage}
-	var files []*github.CommitFile
+// detailState carries one commit's detail pagination between fetchDetails
+// calls: the raw files gathered so far, the next page to fetch (0 once the
+// last page is in), and how many pages have been fetched.
+type detailState struct {
+	files []*github.CommitFile
+	next  int
+	pages int
+}
+
+// fetchDetails fetches commit detail pages for cm, starting at st.next, until
+// the last page or, with onePage, after a single page. With guard it checks the
+// request budget before each page and stops with apibudget.ErrBudgetExceeded
+// instead of dispatching a request the ceiling would refuse. Whatever has been
+// gathered is written to cm on every return, so a stop keeps it.
+func (c *Client) fetchDetails(ctx context.Context, cm *model.Commit, q model.Query, st *detailState, onePage, guard bool) error {
+	owner, repo, ok := splitRepo(cm.Repo)
+	if !ok {
+		return fmt.Errorf("invalid repo %q", cm.Repo)
+	}
 	needFiles := q.IncludeFiles || q.IncludeDiffs
-	for page := 1; ; page++ {
-		if page > maxPages {
+	defer func() {
+		if needFiles {
+			cm.Files = githubFiles(st.files, q)
+		}
+		if cm.Changes == 0 && (cm.Additions != 0 || cm.Deletions != 0) {
+			cm.Changes = cm.Additions + cm.Deletions
+		}
+	}()
+
+	opts := &github.ListOptions{PerPage: c.perPage, Page: st.next}
+	for {
+		if st.pages >= maxPages {
 			return fmt.Errorf("get commit details %s/%s@%s: exceeded max pages (%d)", owner, repo, cm.SHA, maxPages)
+		}
+		if guard && c.budgetRemaining() <= 0 {
+			return apibudget.ErrBudgetExceeded
 		}
 		rc, resp, err := c.gh.Repositories.GetCommit(ctx, owner, repo, cm.SHA, opts)
 		if err != nil {
 			return apiError(fmt.Sprintf("get commit details %s/%s@%s", owner, repo, cm.SHA), err)
 		}
+		st.pages++
 		if s := rc.GetStats(); s != nil {
 			cm.Additions = s.GetAdditions()
 			cm.Deletions = s.GetDeletions()
 			cm.Changes = s.GetTotal()
 		}
-		if needFiles {
-			files = append(files, rc.Files...)
+		st.next = 0
+		if !needFiles {
+			return nil
 		}
-		if resp.NextPage == 0 || !needFiles {
-			break
+		st.files = append(st.files, rc.Files...)
+		if resp == nil || resp.NextPage == 0 {
+			return nil
+		}
+		st.next = resp.NextPage
+		if onePage {
+			return nil
 		}
 		opts.Page = resp.NextPage
 	}
-	if needFiles {
-		cm.Files = githubFiles(files, q)
-	}
-	if cm.Changes == 0 && (cm.Additions != 0 || cm.Deletions != 0) {
-		cm.Changes = cm.Additions + cm.Deletions
-	}
-	return nil
 }
 
 func githubFiles(files []*github.CommitFile, q model.Query) []model.File {

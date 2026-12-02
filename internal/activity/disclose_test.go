@@ -184,6 +184,7 @@ func TestEveryDisclosureCarriesAReason(t *testing.T) {
 		activity.QuotaExhausted("2026-07-25T14:32:00Z"),
 		activity.QuotaExhausted(""),
 		activity.EnrichmentPartial(3, 10),
+		activity.CommitDetailPartial(3, 10),
 	}
 	for _, d := range all {
 		if d.Kind == "" {
@@ -204,6 +205,7 @@ func TestBoundedDisclosuresCarryANextAction(t *testing.T) {
 		activity.QuotaExhausted("2026-07-25T14:32:00Z"),
 		activity.QuotaExhausted(""),
 		activity.EnrichmentPartial(3, 10),
+		activity.CommitDetailPartial(3, 10),
 		activity.ProviderCapped(),
 		activity.PatchTruncated(),
 		activity.AncestryDiverged(),
@@ -231,6 +233,20 @@ func TestBudgetBoundedReportsTheNumbers(t *testing.T) {
 	got := activity.BudgetBounded(37, 40)
 	if !strings.Contains(got.Reason, "40") || !strings.Contains(got.Reason, "37") {
 		t.Errorf("reason omits the ceiling or the consumption: %q", got.Reason)
+	}
+}
+
+func TestCommitDetailPartialReportsTheNumbers(t *testing.T) {
+	t.Parallel()
+	got := activity.CommitDetailPartial(30, 100)
+	if got.Kind != model.DisclosureEnrichmentPartial {
+		t.Errorf("Kind = %q, want %q", got.Kind, model.DisclosureEnrichmentPartial)
+	}
+	if !strings.Contains(got.Reason, "Detail fetched for 30 of 100 commits") {
+		t.Errorf("reason omits the enriched count: %q", got.Reason)
+	}
+	if !strings.Contains(got.Reason, "first 30 commits in result order") {
+		t.Errorf("reason does not say which commits were enriched: %q", got.Reason)
 	}
 }
 

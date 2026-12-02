@@ -196,3 +196,18 @@ func EnrichmentPartial(delivered, requested int) model.Disclosure {
 		NextAction: "Retry after resolving the stop; raise --max-requests if the request ceiling was reached.",
 	}
 }
+
+// CommitDetailPartial reports that the request ceiling left only the first
+// enriched of total commits with their per-commit detail (stats, files, diffs).
+// Commit results carry no per-commit enrichment marker, so this is how a reader
+// tells an unenriched commit from one that changed nothing: detail is always
+// fetched for a prefix of the result, in result order.
+func CommitDetailPartial(enriched, total int) model.Disclosure {
+	return model.Disclosure{
+		Kind: model.DisclosureEnrichmentPartial,
+		Reason: fmt.Sprintf("Detail fetched for %d of %d commits: the request ceiling was reached, "+
+			"so stats, files and diffs are complete for the first %d commits in result order. "+
+			"Later commits may carry no detail, or only part of a long file list.", enriched, total, enriched),
+		NextAction: "Raise --max-requests, or lower --max-commits or narrow the window so detail fits the ceiling.",
+	}
+}
