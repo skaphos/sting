@@ -280,6 +280,14 @@ type CostReport struct {
 	QuotaRemaining int       `json:"quota_remaining"`
 	QuotaLimit     int       `json:"quota_limit"`
 	QuotaResetsAt  time.Time `json:"quota_resets_at,omitempty"`
+
+	// The Quota* fields above describe the primary (core) rate-limit resource;
+	// responses are attributed by X-RateLimit-Resource so the two never mix. The
+	// Search* fields describe GitHub's separate, much smaller search quota and
+	// are omitted when no search response was observed.
+	SearchQuotaRemaining int       `json:"search_quota_remaining,omitempty"`
+	SearchQuotaLimit     int       `json:"search_quota_limit,omitempty"`
+	SearchQuotaResetsAt  time.Time `json:"search_quota_resets_at,omitempty"`
 }
 
 // Disclosure states something that bounded or degraded a result, with the

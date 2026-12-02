@@ -499,3 +499,59 @@ func TestMeteredIsTheDefault(t *testing.T) {
 		t.Errorf("Consumed() = %d, want 1: requests are metered unless marked otherwise", got)
 	}
 }
+
+// TestQuotaIsTrackedPerResource covers interleaved search and core responses:
+// each resource keeps its own limit/remaining/reset, so a search response (limit
+// 30) never overwrites the core quota (limit 5000) or the reverse.
+func TestQuotaIsTrackedPerResource(t *testing.T) {
+	t.Parallel()
+	coreReset := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	searchReset := coreReset.Add(time.Minute)
+	headers := []http.Header{
+		{"X-Ratelimit-Resource": {"core"}, "X-Ratelimit-Limit": {"5000"}, "X-Ratelimit-Remaining": {"4990"}, "X-Ratelimit-Reset": {strconv.FormatInt(coreReset.Unix(), 10)}},
+		{"X-Ratelimit-Resource": {"search"}, "X-Ratelimit-Limit": {"30"}, "X-Ratelimit-Remaining": {"29"}, "X-Ratelimit-Reset": {strconv.FormatInt(searchReset.Unix(), 10)}},
+		{"X-Ratelimit-Resource": {"core"}, "X-Ratelimit-Limit": {"5000"}, "X-Ratelimit-Remaining": {"4989"}, "X-Ratelimit-Reset": {strconv.FormatInt(coreReset.Unix(), 10)}},
+		// An unreported resource must not disturb either observation.
+		{"X-Ratelimit-Resource": {"graphql"}, "X-Ratelimit-Limit": {"5000"}, "X-Ratelimit-Remaining": {"1"}, "X-Ratelimit-Reset": {"1"}},
+	}
+	stub := &stubTransport{onCall: func(n int) http.Header { return headers[n-1] }}
+	tr := apibudget.NewTransport(stub, 0)
+	for range headers {
+		if _, err := tr.RoundTrip(newRequest(t)); err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+	}
+
+	got := tr.Report()
+	if got.QuotaLimit != 5000 || got.QuotaRemaining != 4989 || !got.QuotaResetsAt.Equal(coreReset) {
+		t.Errorf("core quota = %d/%d reset %v, want 4989/5000 reset %v",
+			got.QuotaRemaining, got.QuotaLimit, got.QuotaResetsAt, coreReset)
+	}
+	if got.SearchQuotaLimit != 30 || got.SearchQuotaRemaining != 29 || !got.SearchQuotaResetsAt.Equal(searchReset) {
+		t.Errorf("search quota = %d/%d reset %v, want 29/30 reset %v",
+			got.SearchQuotaRemaining, got.SearchQuotaLimit, got.SearchQuotaResetsAt, searchReset)
+	}
+}
+
+// TestSearchOnlyResponsesLeaveCoreQuotaUnseen: a search response must not
+// populate the core fields.
+func TestSearchOnlyResponsesLeaveCoreQuotaUnseen(t *testing.T) {
+	t.Parallel()
+	stub := &stubTransport{header: http.Header{
+		"X-Ratelimit-Resource": {"search"}, "X-Ratelimit-Limit": {"30"}, "X-Ratelimit-Remaining": {"7"},
+	}}
+	tr := apibudget.NewTransport(stub, 0)
+	if _, err := tr.RoundTrip(newRequest(t)); err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	if tr.QuotaSeen() {
+		t.Error("QuotaSeen() = true after only a search response, want false")
+	}
+	got := tr.Report()
+	if got.QuotaLimit != 0 || got.QuotaRemaining != 0 {
+		t.Errorf("core quota = %d/%d, want unset", got.QuotaRemaining, got.QuotaLimit)
+	}
+	if got.SearchQuotaLimit != 30 || got.SearchQuotaRemaining != 7 {
+		t.Errorf("search quota = %d/%d, want 7/30", got.SearchQuotaRemaining, got.SearchQuotaLimit)
+	}
+}
