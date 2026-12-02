@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: MIT
+// Package ghrate coordinates GitHub rate limits across every client in the
+// process. Each MCP tool call builds its own ghclient.Client, so a limit that
+// one call learns about would otherwise be invisible to the calls running
+// beside it: twelve parallel PR queries would all hit an exhausted search
+// limit and fail, rather than one of them noticing and the rest waiting.
+//
+// The governor works at the HTTP transport layer and is driven by GitHub's own
+// response headers (X-RateLimit-Resource, -Remaining, -Reset and Retry-After),
+// not by hard-coded limits, so it behaves the same on GitHub Enterprise Server
+// where the limits differ. Each resource (core, search, graphql, ...) is
+// tracked separately because GitHub meters them separately: an exhausted
+// search limit must not hold back core requests.
+//
+// Waiting is bounded. A wait up to MaxWait is cheaper than failing a query the
+// caller would only re-issue; anything longer fails as before, and the provider
+// error carries the reset time so the caller can schedule its own retry.
+package ghrate
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// MaxWait is the longest the governor sleeps for a rate limit before giving up
+// and returning the rate-limit failure. It covers GitHub's search window (the
+// search limit resets every minute) and short secondary-limit Retry-After
+// values, while an exhausted hourly core limit still fails promptly.
+const MaxWait = 60 * time.Second
+
+// MaxRetries bounds how many times one request is re-sent after a rate-limited
+// response. Each retry also passes through the request budget below the
+// governor, so a budget can still stop a query that keeps being throttled.
+const MaxRetries = 3
+
+// minBackoff is the wait used when GitHub reports an exhausted limit whose
+// reset time is already in the past (clock skew, or a reset that has just
+// happened): retrying at once would only burn requests.
+const minBackoff = time.Second
+
+// resetBuffer is added to a primary-limit reset time. X-RateLimit-Reset has
+// one-second resolution, and a request sent at the exact reset second can still
+// be counted against the old window.
+const resetBuffer = time.Second
+
+// maxDrain bounds how much of a rate-limited response body is read before the
+// connection is reused for the retry.
+const maxDrain = 64 << 10
+
+// Clock is the time source and sleeper. Tests inject a fake so no test really
+// sleeps.
+type Clock interface {
+	Now() time.Time
+	// Sleep blocks for d or until ctx is done, returning ctx.Err() in the
+	// latter case.
+	Sleep(ctx context.Context, d time.Duration) error
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
+
+func (realClock) Sleep(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// Registry hands out one Governor per key. The process-wide default is what
+// lets independent clients coordinate.
+type Registry struct {
+	clock Clock
+	mu    sync.Mutex
+	govs  map[string]*Governor
+}
+
+var defaultRegistry = NewRegistry(nil)
+
+// Default returns the process-wide registry.
+func Default() *Registry { return defaultRegistry }
+
+// NewRegistry builds a registry whose governors use clock; nil means the real
+// clock.
+func NewRegistry(clock Clock) *Registry {
+	if clock == nil {
+		clock = realClock{}
+	}
+	return &Registry{clock: clock, govs: map[string]*Governor{}}
+}
+
+// Governor returns the governor for key, creating it on first use. Callers key
+// by API host and credential: GitHub meters each token separately, so two
+// tokens against the same host must not throttle each other.
+func (r *Registry) Governor(key string) *Governor {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	g, ok := r.govs[key]
+	if !ok {
+		g = &Governor{clock: r.clock, resources: map[string]resourceState{}}
+		r.govs[key] = g
+	}
+	return g
+}
+
+// Governor holds the rate-limit state shared by every client of one host and
+// credential.
+type Governor struct {
+	clock Clock
+
+	mu        sync.Mutex
+	resources map[string]resourceState
+	// pausedUntil is a secondary-limit pause (Retry-After). GitHub applies
+	// secondary limits to the credential rather than to one resource, so it
+	// holds back every request.
+	pausedUntil time.Time
+}
+
+type resourceState struct {
+	limit     int
+	remaining int
+	reset     time.Time
+}
+
+// hold describes why a request must wait before it may be sent.
+type hold struct {
+	wait      time.Duration
+	secondary bool
+	resource  string
+	limit     int
+	reset     time.Time
+}
+
+// reserve reports how long a request against resource must wait. When it may
+// go now, it optimistically takes one unit of the known remaining quota, so a
+// burst of concurrent requests stops at the limit instead of all being sent
+// and all failing; the next response's headers overwrite the estimate.
+func (g *Governor) reserve(resource string) hold {
+	now := g.clock.Now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	h := hold{resource: resource}
+	if g.pausedUntil.After(now) {
+		h.wait, h.secondary = g.pausedUntil.Sub(now), true
+	}
+	st, ok := g.resources[resource]
+	if ok && st.remaining <= 0 && st.reset.After(now) {
+		if d := st.reset.Sub(now); d > h.wait {
+			h.wait, h.secondary = d, false
+		}
+		h.limit, h.reset = st.limit, st.reset
+	}
+	if h.wait <= 0 && ok && st.remaining > 0 {
+		st.remaining--
+		g.resources[resource] = st
+	}
+	return h
+}
+
+// observe records the rate headers of a response. It returns the resource the
+// response was charged to, which GitHub names in X-RateLimit-Resource; the
+// path-based guess is only a fallback for servers that omit the header.
+func (g *Governor) observe(guess string, h http.Header) string {
+	resource := guess
+	if named := strings.ToLower(strings.TrimSpace(h.Get("X-RateLimit-Resource"))); named != "" {
+		resource = named
+	}
+	now := g.clock.Now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if d, ok := retryAfter(h); ok {
+		if until := now.Add(d); until.After(g.pausedUntil) {
+			g.pausedUntil = until
+		}
+	}
+	remaining, haveRemaining := intHeader(h, "X-RateLimit-Remaining")
+	reset, haveReset := intHeader(h, "X-RateLimit-Reset")
+	if !haveRemaining || !haveReset {
+		// A partial observation (a proxy that strips some headers) must not
+		// erase what an earlier full one reported.
+		return resource
+	}
+	st := resourceState{remaining: remaining, reset: time.Unix(int64(reset), 0).Add(resetBuffer)}
+	if limit, ok := intHeader(h, "X-RateLimit-Limit"); ok {
+		st.limit = limit
+	}
+	if remaining <= 0 && !st.reset.After(now) {
+		st.reset = now.Add(minBackoff)
+	}
+	g.resources[resource] = st
+	return resource
+}
+
+// Transport wraps next with the governor. attemptTimeout bounds each attempt
+// (headers and body) on its own, replacing an http.Client-wide timeout, which
+// would otherwise also cut short a legitimate rate-limit wait. next is where
+// every attempt is dispatched, so a request budget installed there counts
+// retries and can refuse them.
+func (g *Governor) Transport(next http.RoundTripper, attemptTimeout time.Duration) http.RoundTripper {
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	return &transport{gov: g, next: next, attemptTimeout: attemptTimeout}
+}
+
+type transport struct {
+	gov            *Governor
+	next           http.RoundTripper
+	attemptTimeout time.Duration
+}
+
+// RoundTrip implements http.RoundTripper.
+func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resource, governed := resourceFor(req.URL.Path)
+	if !governed {
+		return t.attempt(req, req.Body)
+	}
+	for retry := 0; ; retry++ {
+		if resp, err := t.awaitTurn(req, resource); resp != nil || err != nil {
+			return resp, err
+		}
+		body, err := attemptBody(req, retry)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := t.attempt(req, body)
+		if err != nil {
+			return nil, err
+		}
+		resource = t.gov.observe(resource, resp.Header)
+		if !rateLimited(resp) || retry >= MaxRetries || !replayable(req) {
+			return resp, nil
+		}
+		// Retry only when the response says how long to wait and that wait is
+		// short; otherwise hand the real response back so its headers reach
+		// the caller's error.
+		_, hasRetryAfter := retryAfter(resp.Header)
+		_, hasReset := intHeader(resp.Header, "X-RateLimit-Reset")
+		if (!hasRetryAfter && !hasReset) || t.gov.peek(resource) > MaxWait {
+			return resp, nil
+		}
+		drain(resp)
+	}
+}
+
+// maxWaitRounds bounds how many consecutive holds one request sits through
+// before it is sent regardless. A hold can be renewed while a request waits
+// (other requests spend the fresh window first); after a few rounds GitHub's
+// own answer is better than waiting on.
+const maxWaitRounds = MaxRetries + 1
+
+// awaitTurn blocks until req may be sent. It returns a refusal response when
+// the hold is longer than MaxWait, and the context error when the caller gives
+// up while waiting; both nil means send now.
+func (t *transport) awaitTurn(req *http.Request, resource string) (*http.Response, error) {
+	for range maxWaitRounds {
+		h := t.gov.reserve(resource)
+		if h.wait <= 0 {
+			return nil, nil
+		}
+		if h.wait > MaxWait {
+			return refusal(req, h), nil
+		}
+		if err := t.gov.clock.Sleep(req.Context(), h.wait); err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+// peek reports the current hold for resource without reserving quota.
+func (g *Governor) peek(resource string) time.Duration {
+	now := g.clock.Now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var wait time.Duration
+	if g.pausedUntil.After(now) {
+		wait = g.pausedUntil.Sub(now)
+	}
+	if st, ok := g.resources[resource]; ok && st.remaining <= 0 && st.reset.After(now) {
+		wait = max(wait, st.reset.Sub(now))
+	}
+	return wait
+}
+
+// attempt dispatches one try under its own timeout. The timeout's context
+// lives until the response body is closed, so a slow body read is bounded too.
+func (t *transport) attempt(req *http.Request, body io.ReadCloser) (*http.Response, error) {
+	ctx, cancel := req.Context(), context.CancelFunc(func() {})
+	if t.attemptTimeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, t.attemptTimeout)
+	}
+	out := req.Clone(ctx)
+	out.Body = body
+	resp, err := t.next.RoundTrip(out)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if resp.Body == nil {
+		cancel()
+		return resp, nil
+	}
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
+}
+
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel()
+	return err
+}
+
+// attemptBody returns the body for attempt number retry: the original on the
+// first, a fresh copy on later ones.
+func attemptBody(req *http.Request, retry int) (io.ReadCloser, error) {
+	if retry == 0 || req.Body == nil || req.Body == http.NoBody {
+		return req.Body, nil
+	}
+	return req.GetBody()
+}
+
+// replayable reports whether req can be sent again: it has no body, or one
+// the standard library can recreate.
+func replayable(req *http.Request) bool {
+	return req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+}
+
+func drain(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrain))
+	_ = resp.Body.Close()
+}
+
+// rateLimited reports whether resp is a GitHub rate-limit rejection: a 403 or
+// 429 carrying either a Retry-After (secondary limit) or an exhausted
+// X-RateLimit-Remaining (primary limit). A 403 without those signals is a
+// permission denial and is returned untouched.
+func rateLimited(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+		return false
+	}
+	if _, ok := retryAfter(resp.Header); ok {
+		return true
+	}
+	return resp.Header.Get("X-RateLimit-Remaining") == "0"
+}
+
+// resourceFor guesses the rate-limit resource a request will be charged to, so
+// a request can wait on known exhaustion before it is sent. The response's
+// X-RateLimit-Resource header is authoritative once it arrives. The
+// GitHub Enterprise Server API prefix is stripped first. /rate_limit is not
+// governed: GitHub does not charge it, and it is how a caller learns the state.
+func resourceFor(path string) (string, bool) {
+	p := strings.TrimPrefix(path, "/api/v3")
+	switch {
+	case p == "/rate_limit":
+		return "", false
+	case strings.HasPrefix(p, "/search/code"):
+		return "code_search", true
+	case strings.HasPrefix(p, "/search/"):
+		return "search", true
+	case p == "/graphql" || path == "/api/graphql":
+		return "graphql", true
+	}
+	return "core", true
+}
+
+// refusal answers a request that would certainly be rejected without sending
+// it, in the shape GitHub itself uses, so go-github produces its usual typed
+// rate-limit error carrying the reset time or Retry-After.
+func refusal(req *http.Request, h hold) *http.Response {
+	header := http.Header{}
+	header.Set("Content-Type", "application/json; charset=utf-8")
+	var msg, doc string
+	if h.secondary {
+		header.Set("Retry-After", strconv.FormatInt(int64(math.Ceil(h.wait.Seconds())), 10))
+		msg = fmt.Sprintf("secondary rate limit in effect for %s; not sent", h.wait.Round(time.Second))
+		doc = "https://docs.github.com/rest/using-the-rest-api/rate-limits-for-the-rest-api#about-secondary-rate-limits"
+	} else {
+		header.Set("X-RateLimit-Remaining", "0")
+		header.Set("X-RateLimit-Reset", strconv.FormatInt(h.reset.Unix(), 10))
+		header.Set("X-RateLimit-Resource", h.resource)
+		if h.limit > 0 {
+			header.Set("X-RateLimit-Limit", strconv.Itoa(h.limit))
+		}
+		msg = fmt.Sprintf("API rate limit for the %s resource exhausted until %s; not sent",
+			h.resource, h.reset.UTC().Format(time.RFC3339))
+		doc = "https://docs.github.com/rest/using-the-rest-api/rate-limits-for-the-rest-api"
+	}
+	body := fmt.Sprintf("{%q:%q,%q:%q}", "message", msg, "documentation_url", doc)
+	return &http.Response{
+		Status:        "403 Forbidden",
+		StatusCode:    http.StatusForbidden,
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        header,
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       req,
+	}
+}
+
+// retryAfter parses Retry-After as delay-seconds, the form GitHub sends.
+func retryAfter(h http.Header) (time.Duration, bool) {
+	n, ok := intHeader(h, "Retry-After")
+	if !ok || n < 0 {
+		return 0, false
+	}
+	return time.Duration(n) * time.Second, true
+}
+
+func intHeader(h http.Header, key string) (int, bool) {
+	raw := strings.TrimSpace(h.Get(key))
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}

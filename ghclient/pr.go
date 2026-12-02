@@ -32,7 +32,7 @@ func (c *Client) newPRSession(limit int) (*prSession, error) {
 	if limit < 0 {
 		return nil, fmt.Errorf("max_requests must be >= 0")
 	}
-	client, err := New(c.token, c.baseURL, c.perPage, WithRequestBudget(limit))
+	client, err := New(c.token, c.baseURL, c.perPage, WithRequestBudget(limit), withRateRegistry(c.rates))
 	if err != nil {
 		return nil, err
 	}
@@ -144,11 +144,17 @@ func prErrorReason(err error) string {
 	var rl *github.RateLimitError
 	var ab *github.AbuseRateLimitError
 	if errors.As(err, &rl) || errors.As(err, &ab) {
+		if retry := rateLimitRetry(err); retry != "" {
+			return "GitHub " + rateLimitResource(err) + "rate limit; " + retry
+		}
 		return "GitHub rate limit; retry after the provider reset"
 	}
 	var er *github.ErrorResponse
 	if errors.As(err, &er) && er.Response != nil {
 		if isRateLimited(er) {
+			if retry := rateLimitRetry(err); retry != "" {
+				return "GitHub rate limit; " + retry
+			}
 			return "GitHub rate limit; retry later"
 		}
 		return fmt.Sprintf("GitHub HTTP %d; check target access and dedicated credentials", er.Response.StatusCode)

@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: MIT
+package ghrate
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/skaphos/sting/internal/apibudget"
+)
+
+var epoch = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+// fakeClock advances only when slept on, so no test really sleeps.
+type fakeClock struct {
+	mu      sync.Mutex
+	now     time.Time
+	sleeps  []time.Duration
+	onSleep func()
+}
+
+func newFakeClock() *fakeClock { return &fakeClock{now: epoch} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Sleep(ctx context.Context, d time.Duration) error {
+	c.mu.Lock()
+	c.sleeps = append(c.sleeps, d)
+	hook := c.onSleep
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *fakeClock) slept() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.sleeps...)
+}
+
+// stub answers each request with the next scripted response and records the
+// paths it was sent.
+type stub struct {
+	mu    sync.Mutex
+	paths []string
+	reply func(n int, req *http.Request) *http.Response
+}
+
+func (s *stub) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.mu.Lock()
+	s.paths = append(s.paths, req.URL.Path)
+	n := len(s.paths)
+	s.mu.Unlock()
+	return s.reply(n, req), nil
+}
+
+func (s *stub) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.paths)
+}
+
+func respond(status int, header map[string]string) *http.Response {
+	h := http.Header{}
+	for k, v := range header {
+		h.Set(k, v)
+	}
+	return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(`{}`))}
+}
+
+func unix(t time.Time) string { return strconv.FormatInt(t.Unix(), 10) }
+
+func get(t *testing.T, rt http.RoundTripper, ctx context.Context, path string) (*http.Response, error) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example.test"+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := rt.RoundTrip(req)
+	if resp != nil {
+		t.Cleanup(func() { _ = resp.Body.Close() })
+	}
+	return resp, err
+}
+
+func TestRetriesAfterRetryAfter(t *testing.T) {
+	clock := newFakeClock()
+	s := &stub{reply: func(n int, _ *http.Request) *http.Response {
+		if n == 1 {
+			return respond(http.StatusForbidden, map[string]string{"Retry-After": "5"})
+		}
+		return respond(http.StatusOK, nil)
+	}}
+	rt := NewRegistry(clock).Governor("k").Transport(s, 0)
+	resp, err := get(t, rt, context.Background(), "/search/issues")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("resp=%v err=%v, want the retried 200", resp, err)
+	}
+	if s.count() != 2 {
+		t.Errorf("requests = %d, want 2", s.count())
+	}
+	if got := clock.slept(); len(got) != 1 || got[0] != 5*time.Second {
+		t.Errorf("sleeps = %v, want [5s]", got)
+	}
+}
+
+func TestWaitsForSearchResetBeforeSending(t *testing.T) {
+	clock := newFakeClock()
+	reset := epoch.Add(30 * time.Second)
+	s := &stub{reply: func(_ int, req *http.Request) *http.Response {
+		if strings.HasPrefix(req.URL.Path, "/search/") {
+			return respond(http.StatusOK, map[string]string{
+				"X-RateLimit-Resource": "search", "X-RateLimit-Remaining": "0",
+				"X-RateLimit-Limit": "30", "X-RateLimit-Reset": unix(reset),
+			})
+		}
+		return respond(http.StatusOK, map[string]string{
+			"X-RateLimit-Resource": "core", "X-RateLimit-Remaining": "4000", "X-RateLimit-Reset": unix(epoch.Add(time.Hour)),
+		})
+	}}
+	rt := NewRegistry(clock).Governor("k").Transport(s, 0)
+	if _, err := get(t, rt, context.Background(), "/search/issues"); err != nil {
+		t.Fatal(err)
+	}
+	// Core is metered separately: an exhausted search limit must not hold it.
+	if _, err := get(t, rt, context.Background(), "/repos/acme/a/pulls"); err != nil {
+		t.Fatal(err)
+	}
+	if got := clock.slept(); len(got) != 0 {
+		t.Fatalf("core request waited on the search limit: %v", got)
+	}
+	if _, err := get(t, rt, context.Background(), "/search/issues"); err != nil {
+		t.Fatal(err)
+	}
+	want := 30*time.Second + resetBuffer
+	if got := clock.slept(); len(got) != 1 || got[0] != want {
+		t.Errorf("sleeps = %v, want [%v] before the second search", got, want)
+	}
+	if s.count() != 3 {
+		t.Errorf("requests = %d, want 3 (none wasted on a certain rejection)", s.count())
+	}
+}
+
+func TestNoRetryBeyondBound(t *testing.T) {
+	clock := newFakeClock()
+	reset := epoch.Add(time.Hour)
+	s := &stub{reply: func(int, *http.Request) *http.Response {
+		return respond(http.StatusForbidden, map[string]string{
+			"X-RateLimit-Resource": "core", "X-RateLimit-Remaining": "0",
+			"X-RateLimit-Limit": "5000", "X-RateLimit-Reset": unix(reset),
+		})
+	}}
+	rt := NewRegistry(clock).Governor("k").Transport(s, 0)
+	resp, err := get(t, rt, context.Background(), "/repos/acme/a/commits")
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("resp=%v err=%v, want the provider's 403", resp, err)
+	}
+	if s.count() != 1 || len(clock.slept()) != 0 {
+		t.Fatalf("requests=%d sleeps=%v, want one request and no wait", s.count(), clock.slept())
+	}
+
+	// The next request is answered without reaching the provider, carrying
+	// the reset time so the caller's error can name it.
+	resp, err = get(t, rt, context.Background(), "/repos/acme/b/commits")
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("resp=%v err=%v, want a refusal", resp, err)
+	}
+	if s.count() != 1 {
+		t.Errorf("requests = %d, want the refusal not to be sent", s.count())
+	}
+	if got := resp.Header.Get("X-RateLimit-Reset"); got != unix(reset.Add(resetBuffer)) {
+		t.Errorf("refusal reset = %q, want %q", got, unix(reset.Add(resetBuffer)))
+	}
+	if resp.Header.Get("X-RateLimit-Remaining") != "0" || resp.Header.Get("X-RateLimit-Limit") != "5000" ||
+		resp.Header.Get("X-RateLimit-Resource") != "core" {
+		t.Errorf("refusal headers = %v", resp.Header)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), reset.Add(resetBuffer).Format(time.RFC3339)) {
+		t.Errorf("refusal body = %s, want the reset time", body)
+	}
+
+	// /rate_limit is free and is how a caller learns the state: never held.
+	if _, err := get(t, rt, context.Background(), "/rate_limit"); err != nil || s.count() != 2 {
+		t.Errorf("rate_limit held: err=%v requests=%d", err, s.count())
+	}
+}
+
+func TestSecondaryLimitBeyondBoundRefusesAllResources(t *testing.T) {
+	clock := newFakeClock()
+	s := &stub{reply: func(int, *http.Request) *http.Response {
+		return respond(http.StatusTooManyRequests, map[string]string{"Retry-After": "600"})
+	}}
+	rt := NewRegistry(clock).Governor("k").Transport(s, 0)
+	if resp, _ := get(t, rt, context.Background(), "/search/issues"); resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want the provider's 429", resp.StatusCode)
+	}
+	resp, err := get(t, rt, context.Background(), "/repos/acme/a")
+	if err != nil || resp.StatusCode != http.StatusForbidden || resp.Header.Get("Retry-After") != "600" {
+		t.Fatalf("resp=%v err=%v, want a refusal with Retry-After 600", resp, err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), "secondary-rate-limits") {
+		t.Errorf("refusal body = %s, want the secondary-limit documentation_url", body)
+	}
+	if s.count() != 1 {
+		t.Errorf("requests = %d, want 1", s.count())
+	}
+}
+
+func TestContextCanceledDuringWait(t *testing.T) {
+	clock := newFakeClock()
+	ctx, cancel := context.WithCancel(context.Background())
+	clock.onSleep = cancel
+	s := &stub{reply: func(int, *http.Request) *http.Response {
+		return respond(http.StatusForbidden, map[string]string{"Retry-After": "20"})
+	}}
+	rt := NewRegistry(clock).Governor("k").Transport(s, 0)
+	_, err := get(t, rt, ctx, "/search/issues")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if s.count() != 1 {
+		t.Errorf("requests = %d, want no retry after cancellation", s.count())
+	}
+}
+
+func TestRetriesBoundedAndCountedAgainstBudget(t *testing.T) {
+	throttled := func(int, *http.Request) *http.Response {
+		return respond(http.StatusForbidden, map[string]string{"Retry-After": "1"})
+	}
+
+	t.Run("bounded", func(t *testing.T) {
+		s := &stub{reply: throttled}
+		rt := NewRegistry(newFakeClock()).Governor("k").Transport(s, 0)
+		resp, err := get(t, rt, context.Background(), "/search/issues")
+		if err != nil || resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("resp=%v err=%v", resp, err)
+		}
+		if s.count() != 1+MaxRetries {
+			t.Errorf("requests = %d, want %d", s.count(), 1+MaxRetries)
+		}
+	})
+
+	t.Run("budget", func(t *testing.T) {
+		s := &stub{reply: throttled}
+		budget := apibudget.NewTransport(s, 2)
+		rt := NewRegistry(newFakeClock()).Governor("k").Transport(budget, 0)
+		_, err := get(t, rt, context.Background(), "/search/issues")
+		if !errors.Is(err, apibudget.ErrBudgetExceeded) {
+			t.Fatalf("err = %v, want the budget to stop the retries", err)
+		}
+		if budget.Consumed() != 2 || s.count() != 2 {
+			t.Errorf("consumed=%d sent=%d, want both attempts counted", budget.Consumed(), s.count())
+		}
+	})
+}
+
+func TestPermissionDenialNotRetried(t *testing.T) {
+	s := &stub{reply: func(int, *http.Request) *http.Response { return respond(http.StatusForbidden, nil) }}
+	rt := NewRegistry(newFakeClock()).Governor("k").Transport(s, 0)
+	if resp, err := get(t, rt, context.Background(), "/repos/acme/a"); err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+	if s.count() != 1 {
+		t.Errorf("requests = %d, want 1", s.count())
+	}
+}
+
+func TestPastResetBacksOffBriefly(t *testing.T) {
+	clock := newFakeClock()
+	s := &stub{reply: func(n int, _ *http.Request) *http.Response {
+		if n == 1 {
+			return respond(http.StatusForbidden, map[string]string{
+				"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": unix(epoch.Add(-time.Minute)),
+			})
+		}
+		return respond(http.StatusOK, nil)
+	}}
+	rt := NewRegistry(clock).Governor("k").Transport(s, 0)
+	if resp, err := get(t, rt, context.Background(), "/repos/acme/a"); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+	if got := clock.slept(); len(got) != 1 || got[0] != minBackoff {
+		t.Errorf("sleeps = %v, want [%v]", got, minBackoff)
+	}
+}
+
+func TestRetryReplaysBody(t *testing.T) {
+	var bodies []string
+	s := &stub{reply: func(n int, req *http.Request) *http.Response {
+		b, _ := io.ReadAll(req.Body)
+		bodies = append(bodies, string(b))
+		if n == 1 {
+			return respond(http.StatusForbidden, map[string]string{"Retry-After": "1"})
+		}
+		return respond(http.StatusOK, nil)
+	}}
+	rt := NewRegistry(newFakeClock()).Governor("k").Transport(s, 0)
+	req, err := http.NewRequest(http.MethodPost, "https://api.example.test/graphql", strings.NewReader("q"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := rt.RoundTrip(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+	if len(bodies) != 2 || bodies[1] != "q" {
+		t.Errorf("bodies = %q, want the body replayed", bodies)
+	}
+}
+
+// blocking never answers until its request's context ends.
+type blocking struct{}
+
+func (blocking) RoundTrip(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestAttemptTimeout(t *testing.T) {
+	rt := NewRegistry(newFakeClock()).Governor("k").Transport(blocking{}, 10*time.Millisecond)
+	if _, err := get(t, rt, context.Background(), "/repos/acme/a"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the attempt timeout", err)
+	}
+}
+
+func TestRegistrySharesGovernorPerKey(t *testing.T) {
+	r := NewRegistry(nil)
+	if first := r.Governor("a"); first != r.Governor("a") {
+		t.Error("same key must share a governor")
+	}
+	if r.Governor("a") == r.Governor("b") {
+		t.Error("different keys must not share a governor")
+	}
+	if d := Default(); d != Default() {
+		t.Error("the default registry must be process-wide")
+	}
+}
+
+func TestResourceFor(t *testing.T) {
+	cases := map[string]string{
+		"/search/issues":        "search",
+		"/api/v3/search/issues": "search",
+		"/search/code":          "code_search",
+		"/graphql":              "graphql",
+		"/api/graphql":          "graphql",
+		"/repos/acme/search":    "core",
+	}
+	for path, want := range cases {
+		if got, governed := resourceFor(path); got != want || !governed {
+			t.Errorf("resourceFor(%q) = %q, %v; want %q", path, got, governed, want)
+		}
+	}
+	if _, governed := resourceFor("/api/v3/rate_limit"); governed {
+		t.Error("/rate_limit must not be governed")
+	}
+}
+
+func TestRealClock(t *testing.T) {
+	var c realClock
+	if c.Now().IsZero() {
+		t.Error("Now is zero")
+	}
+	if err := c.Sleep(context.Background(), time.Millisecond); err != nil {
+		t.Errorf("Sleep = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.Sleep(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Errorf("Sleep(canceled) = %v", err)
+	}
+}
