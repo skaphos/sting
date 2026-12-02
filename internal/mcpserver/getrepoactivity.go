@@ -4,6 +4,7 @@ package mcpserver
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -60,7 +61,7 @@ var collectActivity = func(ctx context.Context, cfg config.Config, q model.Activ
 // A budget or quota stop is deliberately NOT an error — CollectActivity returns
 // a populated result plus a disclosure, and surfacing that as a failure would
 // discard evidence the caller can use.
-func (h *handler) getRepoActivity(ctx context.Context, _ *mcp.CallToolRequest, in GetRepoActivityInput) (res *mcp.CallToolResult, out model.ActivityResult, err error) {
+func (h *handler) getRepoActivity(ctx context.Context, call *mcp.CallToolRequest, in GetRepoActivityInput) (res *mcp.CallToolResult, out model.ActivityResult, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			res = errorResult(fmt.Errorf("get_repo_activity: internal error: %v", r))
@@ -105,7 +106,20 @@ func (h *handler) getRepoActivity(ctx context.Context, _ *mcp.CallToolRequest, i
 		return nil, model.ActivityResult{}, rerr
 	}
 
-	result, cerr := collectActivity(ctx, h.cfg, q, h.report())
+	cctx, end := h.begin(ctx, call)
+	defer end()
+	result, cerr := collectActivity(cctx, h.cfg, q, h.report())
+	// The collector records the deadline's context error as collection-failed;
+	// a deadline stop is a bounded result instead, so that entry is replaced by
+	// the disclosure that names the deadline.
+	if cerr != nil && result.SchemaVersion != "" && deadlineHit(cctx) {
+		result.Disclosures = slices.DeleteFunc(result.Disclosures, func(d model.Disclosure) bool {
+			return d.Kind == model.DisclosureCollectionFailed
+		})
+		result.Disclosures = append(result.Disclosures, h.deadlineDisclosure())
+		cerr = nil
+	}
+	cerr = deadlineCause(cctx, cerr)
 	if cerr != nil && result.SchemaVersion == "" {
 		return nil, model.ActivityResult{}, cerr
 	}

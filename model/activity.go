@@ -81,6 +81,9 @@ const (
 const (
 	// DisclosureBudgetBounded: the request ceiling stopped the query.
 	DisclosureBudgetBounded = "budget-bounded"
+	// DisclosureDeadlineBounded: the MCP server's soft per-call deadline
+	// stopped the query.
+	DisclosureDeadlineBounded = "deadline-bounded"
 	// DisclosureCollectionFailed: a provider or cancellation error stopped gathering.
 	DisclosureCollectionFailed = "collection-failed"
 	// DisclosureSearchIncomplete: GitHub could not guarantee a complete search.

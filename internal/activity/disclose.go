@@ -9,6 +9,7 @@ package activity
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/skaphos/sting/model"
 )
@@ -165,6 +166,18 @@ func BudgetBounded(consumed, ceiling int) model.Disclosure {
 		Reason: fmt.Sprintf("The request ceiling of %d was reached after %d requests, so gathering "+
 			"stopped early. What had been collected is reported.", ceiling, consumed),
 		NextAction: "Raise --max-requests, or narrow the window to fit the current ceiling.",
+	}
+}
+
+// DeadlineBounded reports that the MCP server's soft per-call deadline stopped
+// gathering. Like BudgetBounded, the result it accompanies is still a result.
+func DeadlineBounded(limit time.Duration) model.Disclosure {
+	return model.Disclosure{
+		Kind: model.DisclosureDeadlineBounded,
+		Reason: fmt.Sprintf("The server's per-call deadline of %s was reached, so gathering "+
+			"stopped early. What had been collected is reported.", limit),
+		NextAction: "Narrow the window, scope, or max_requests so the query fits, or raise " +
+			"mcp_tool_timeout in the server's configuration.",
 	}
 }
 

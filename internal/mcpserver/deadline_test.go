@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: MIT
+package mcpserver
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/skaphos/sting/config"
+	"github.com/skaphos/sting/internal/commitclient"
+	"github.com/skaphos/sting/model"
+)
+
+// partialCommits is what a collector has gathered when its context ends: one
+// real commit, returned alongside the context error the way ghclient and
+// gitlabclient return partial evidence on any mid-scan failure.
+func partialCommits(ctx context.Context) (model.Result, error) {
+	<-ctx.Done()
+	return model.Result{
+		SchemaVersion: model.SchemaVersion,
+		Author:        "octocat",
+		Count:         1,
+		Commits:       []model.Commit{{SHA: "aaa111", Repo: "acme/widgets", Message: "first"}},
+		Truncated:     true,
+	}, ctx.Err()
+}
+
+func stubCommits(t *testing.T, fn func(context.Context) (model.Result, error)) {
+	t.Helper()
+	orig := collectCommits
+	t.Cleanup(func() { collectCommits = orig })
+	collectCommits = func(ctx context.Context, _ config.Config, _ model.Query, _ ...commitclient.Option) (model.Result, error) {
+		return fn(ctx)
+	}
+}
+
+func hasDisclosure(ds []model.Disclosure, kind string) bool {
+	for _, d := range ds {
+		if d.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func TestGetCommitsDeadlineReturnsPartialWithDisclosure(t *testing.T) {
+	stubCommits(t, partialCommits)
+	h := &handler{cfg: config.Default(), deadline: 20 * time.Millisecond}
+
+	res, out, err := h.getCommits(context.Background(), nil, GetCommitsInput{Author: "octocat"})
+	if err != nil {
+		t.Fatalf("deadline stop surfaced as an error: %v", err)
+	}
+	if res.IsError {
+		t.Errorf("deadline stop marked IsError; it is a bounded result, like a budget stop: %s", firstText(res))
+	}
+	if out.Count != 1 || out.Commits[0].SHA != "aaa111" || !out.Truncated {
+		t.Fatalf("partial evidence lost: %+v", out)
+	}
+	if !hasDisclosure(out.Disclosures, model.DisclosureDeadlineBounded) {
+		t.Fatalf("no deadline-bounded disclosure in %+v", out.Disclosures)
+	}
+	if text := firstText(res); !strings.Contains(text, "per-call deadline of 20ms") || !strings.Contains(text, "aaa111") {
+		t.Errorf("rendered text does not disclose the deadline alongside the evidence:\n%s", text)
+	}
+}
+
+// TestGetCommitsDeadlineEndToEnd runs the real GitHub client against a provider
+// whose second repository never answers: the first repository's commit must
+// come back with the deadline disclosure instead of being lost to a timeout.
+func TestGetCommitsDeadlineEndToEnd(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/repos/acme/stalled/") {
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"sha":"aaa111","html_url":"https://example.com/c/aaa111","author":{"login":"octocat"},
+			"commit":{"message":"first","author":{"name":"Octo","email":"octo@example.com","date":"2026-07-20T10:00:00Z"}}}]`))
+	}))
+	defer srv.Close()
+	h := newTestHandler(t, srv)
+	h.deadline = 200 * time.Millisecond
+
+	res, out, err := h.getCommits(context.Background(), nil, GetCommitsInput{
+		Author: "octocat", Scope: "repos", Repos: []string{"acme/fast", "acme/stalled"},
+		Since: "2026-07-18", Until: "2026-07-25",
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("err=%v isError=%v text=%s", err, res != nil && res.IsError, firstText(res))
+	}
+	if out.Count != 1 || out.Commits[0].SHA != "aaa111" || !out.Truncated {
+		t.Fatalf("partial evidence lost: %+v", out)
+	}
+	if !hasDisclosure(out.Disclosures, model.DisclosureDeadlineBounded) {
+		t.Fatalf("no deadline-bounded disclosure in %+v", out.Disclosures)
+	}
+}
+
+func TestGetCommitsDeadlineWithoutResultNamesDeadline(t *testing.T) {
+	stubCommits(t, func(ctx context.Context) (model.Result, error) {
+		<-ctx.Done()
+		return model.Result{}, ctx.Err()
+	})
+	h := &handler{cfg: config.Default(), deadline: 10 * time.Millisecond}
+
+	_, _, err := h.getCommits(context.Background(), nil, GetCommitsInput{Author: "octocat"})
+	if err == nil || !strings.Contains(err.Error(), "per-call deadline of 10ms") {
+		t.Fatalf("err = %v, want it to name the server deadline rather than a bare timeout", err)
+	}
+}
+
+func TestGetCommitsClientCancellationStillCancels(t *testing.T) {
+	stubCommits(t, partialCommits)
+	h := &handler{cfg: config.Default(), deadline: time.Hour}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(10*time.Millisecond, cancel)
+	start := time.Now()
+	res, out, err := h.getCommits(ctx, nil, GetCommitsInput{Author: "octocat"})
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("client cancellation did not stop collection promptly (%s)", elapsed)
+	}
+	if err != nil {
+		t.Fatalf("unexpected Go error: %v", err)
+	}
+	if !res.IsError || !strings.Contains(firstText(res), "context canceled") {
+		t.Errorf("cancellation should stay a reported failure, got IsError=%v text=%q", res.IsError, firstText(res))
+	}
+	if hasDisclosure(out.Disclosures, model.DisclosureDeadlineBounded) {
+		t.Error("a client cancellation was misreported as the server deadline")
+	}
+}
+
+func TestGetCommitsNoDeadlineWhenDisabled(t *testing.T) {
+	var sawDeadline atomic.Bool
+	stubCommits(t, func(ctx context.Context) (model.Result, error) {
+		_, ok := ctx.Deadline()
+		sawDeadline.Store(ok)
+		return model.Result{SchemaVersion: model.SchemaVersion, Author: "octocat"}, nil
+	})
+	h := &handler{cfg: config.Default()}
+	if _, _, err := h.getCommits(context.Background(), nil, GetCommitsInput{Author: "octocat"}); err != nil {
+		t.Fatal(err)
+	}
+	if sawDeadline.Load() {
+		t.Error("deadline 0 must leave collection unbounded")
+	}
+}
+
+func TestGetRepoActivityDeadlineReplacesCollectionFailed(t *testing.T) {
+	prev := collectActivity
+	t.Cleanup(func() { collectActivity = prev })
+	collectActivity = func(ctx context.Context, _ config.Config, _ model.ActivityQuery, _ ...commitclient.Option) (model.ActivityResult, error) {
+		<-ctx.Done()
+		return model.ActivityResult{
+			SchemaVersion: model.ActivitySchemaVersion,
+			Repo:          "acme/widgets",
+			Commits:       []model.ActivityCommit{{SHA: "aaa111"}},
+			Count:         1,
+			Disclosures: []model.Disclosure{{
+				Kind: model.DisclosureCollectionFailed, Reason: ctx.Err().Error(),
+			}},
+		}, ctx.Err()
+	}
+	h := &handler{cfg: config.Default(), deadline: 10 * time.Millisecond}
+
+	res, out, err := h.getRepoActivity(context.Background(), nil, GetRepoActivityInput{Repo: "acme/widgets"})
+	if err != nil || res.IsError {
+		t.Fatalf("deadline stop reported as failure: err=%v text=%s", err, firstText(res))
+	}
+	if out.Count != 1 {
+		t.Fatalf("partial evidence lost: %+v", out)
+	}
+	if hasDisclosure(out.Disclosures, model.DisclosureCollectionFailed) {
+		t.Error("the bare context error survived beside the deadline disclosure")
+	}
+	if !hasDisclosure(out.Disclosures, model.DisclosureDeadlineBounded) {
+		t.Fatalf("no deadline-bounded disclosure in %+v", out.Disclosures)
+	}
+}
+
+func TestPRToolsDeadlineReturnPartialWithDisclosure(t *testing.T) {
+	oldPRs, oldInbox := collectPRs, collectPRInbox
+	t.Cleanup(func() { collectPRs, collectPRInbox = oldPRs, oldInbox })
+	collectPRs = func(ctx context.Context, _ config.Config, _ model.PRQuery, _ ...commitclient.Option) (model.PRResult, error) {
+		<-ctx.Done()
+		return model.PRResult{SchemaVersion: model.PRSchemaVersion, PRs: []model.PRActivityEntry{}}, ctx.Err()
+	}
+	collectPRInbox = func(ctx context.Context, _ config.Config, _ model.PRInboxQuery, _ ...commitclient.Option) (model.PRInboxResult, error) {
+		<-ctx.Done()
+		return model.PRInboxResult{SchemaVersion: model.PRInboxSchemaVersion, PRs: []model.PRInboxEntry{}}, ctx.Err()
+	}
+	h := &handler{cfg: config.Default(), deadline: 10 * time.Millisecond}
+
+	res, out, err := h.getPRs(context.Background(), nil, GetPRsInput{Author: "octocat"})
+	if err != nil || res.IsError || !out.Truncated || !hasPRDisclosure(out.Disclosures, model.DisclosureDeadlineBounded) {
+		t.Fatalf("get_prs deadline: err=%v isError=%v out=%+v", err, res != nil && res.IsError, out)
+	}
+	ires, iout, err := h.getPRInbox(context.Background(), nil, GetPRInboxInput{User: "octocat"})
+	if err != nil || ires.IsError || !iout.Truncated || !hasPRDisclosure(iout.Disclosures, model.DisclosureDeadlineBounded) {
+		t.Fatalf("get_pr_inbox deadline: err=%v isError=%v out=%+v", err, ires != nil && ires.IsError, iout)
+	}
+}
+
+func hasPRDisclosure(ds []model.PRDisclosure, kind string) bool {
+	for _, d := range ds {
+		if d.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func TestNewReadsToolTimeout(t *testing.T) {
+	cfg := config.Default()
+	cfg.MCPToolTimeout = "soon"
+	if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "mcp_tool_timeout") {
+		t.Fatalf("New accepted an invalid mcp_tool_timeout: %v", err)
+	}
+	cfg.MCPToolTimeout = "0"
+	if _, err := New(cfg); err != nil {
+		t.Fatalf("New rejected a disabled deadline: %v", err)
+	}
+}
+
+// TestProgressNotificationsOverTheProtocol drives a real client/server pair:
+// a call that supplies a progress token hears heartbeats while it runs, with
+// the deadline as the total, and a call without one hears nothing.
+func TestProgressNotificationsOverTheProtocol(t *testing.T) {
+	origInterval := progressInterval
+	progressInterval = 5 * time.Millisecond
+	t.Cleanup(func() { progressInterval = origInterval })
+	stubCommits(t, func(ctx context.Context) (model.Result, error) {
+		select {
+		case <-ctx.Done():
+		case <-time.After(60 * time.Millisecond):
+		}
+		return model.Result{SchemaVersion: model.SchemaVersion, Author: "octocat"}, nil
+	})
+
+	cfg := config.Default()
+	cfg.MCPToolTimeout = "1m"
+	server, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		count atomic.Int32
+		total atomic.Value
+	)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, &mcp.ClientOptions{
+		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+			if req.Params.ProgressToken == "tok" {
+				count.Add(1)
+				total.Store(req.Params.Total)
+			}
+		},
+	})
+	ctx := context.Background()
+	st, ct := mcp.NewInMemoryTransports()
+	ss, err := server.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+	cs, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	params := &mcp.CallToolParams{Name: "get_commits", Arguments: map[string]any{"author": "octocat"}}
+	params.SetProgressToken("tok")
+	if _, err := cs.CallTool(ctx, params); err != nil {
+		t.Fatal(err)
+	}
+	// Notifications are delivered asynchronously; give stragglers a moment.
+	deadline := time.Now().Add(2 * time.Second)
+	for count.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if count.Load() == 0 {
+		t.Fatal("no progress notifications for a call that supplied a progress token")
+	}
+	if got, _ := total.Load().(float64); got != 60 {
+		t.Errorf("progress total = %v, want the 60s deadline", got)
+	}
+
+	before := count.Load()
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "get_commits", Arguments: map[string]any{"author": "octocat"}}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if count.Load() != before {
+		t.Error("progress sent for a call without a progress token")
+	}
+}

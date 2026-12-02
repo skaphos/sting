@@ -46,6 +46,8 @@ type handler struct {
 	cfg config.Config
 	// diag receives per-call credential reports; nil keeps the server silent.
 	diag io.Writer
+	// deadline is the soft per-call deadline (mcp_tool_timeout); 0 disables it.
+	deadline time.Duration
 }
 
 // report returns the option that sends one tool call's credential report to
@@ -137,7 +139,11 @@ func New(cfg config.Config, opts ...Option) (*mcp.Server, error) {
 	if cfg.MaxRequests < 0 {
 		return nil, fmt.Errorf("max_requests must be >= 0")
 	}
-	h := &handler{cfg: cfg}
+	deadline, err := cfg.MCPToolDeadline()
+	if err != nil {
+		return nil, err
+	}
+	h := &handler{cfg: cfg, deadline: deadline}
 	for _, opt := range opts {
 		opt(h)
 	}
@@ -198,7 +204,7 @@ var collectCommits = func(ctx context.Context, cfg config.Config, q model.Query,
 // handler's error value so the SDK does not marshal a fabricated empty result.
 // A later failure returns an IsError tool result plus the populated structured
 // output, preserving both the gathered evidence and the attributable failure.
-func (h *handler) getCommits(ctx context.Context, _ *mcp.CallToolRequest, in GetCommitsInput) (res *mcp.CallToolResult, out model.Result, err error) {
+func (h *handler) getCommits(ctx context.Context, call *mcp.CallToolRequest, in GetCommitsInput) (res *mcp.CallToolResult, out model.Result, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			res = errorResult(fmt.Errorf("get_commits: internal error: %v", r))
@@ -252,7 +258,18 @@ func (h *handler) getCommits(ctx context.Context, _ *mcp.CallToolRequest, in Get
 		return nil, model.Result{}, rerr
 	}
 
-	result, colErr := collectCommits(ctx, h.cfg, q, h.report())
+	cctx, end := h.begin(ctx, call)
+	defer end()
+	result, colErr := collectCommits(cctx, h.cfg, q, h.report())
+	// A deadline stop is a bounded result, not a failure: like a budget stop,
+	// the evidence gathered so far is returned with a disclosure saying why it
+	// stopped. A client cancellation leaves deadlineHit false and falls through.
+	if colErr != nil && result.SchemaVersion != "" && deadlineHit(cctx) {
+		result.Truncated = true
+		result.Disclosures = append(result.Disclosures, h.deadlineDisclosure())
+		colErr = nil
+	}
+	colErr = deadlineCause(cctx, colErr)
 	if colErr != nil {
 		if len(result.Commits) > 0 || len(result.Skipped) > 0 {
 			md := render.Markdown(result)

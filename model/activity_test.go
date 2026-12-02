@@ -244,6 +244,7 @@ func TestDisclosureKindsDistinct(t *testing.T) {
 	t.Parallel()
 	kinds := []string{
 		model.DisclosureBudgetBounded,
+		model.DisclosureDeadlineBounded,
 		model.DisclosureQuotaExhausted,
 		model.DisclosureProviderCapped,
 		model.DisclosurePatchTruncated,

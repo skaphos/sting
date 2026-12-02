@@ -39,7 +39,7 @@ var collectPRs = func(ctx context.Context, cfg config.Config, q model.PRQuery, o
 	return c.CollectPRs(ctx, q)
 }
 
-func (h *handler) getPRs(ctx context.Context, _ *mcp.CallToolRequest, in GetPRsInput) (res *mcp.CallToolResult, out model.PRResult, err error) {
+func (h *handler) getPRs(ctx context.Context, call *mcp.CallToolRequest, in GetPRsInput) (res *mcp.CallToolResult, out model.PRResult, err error) {
 	defer func() {
 		if recover() != nil {
 			res = errorResult(fmt.Errorf("get_prs: internal error"))
@@ -51,7 +51,15 @@ func (h *handler) getPRs(ctx context.Context, _ *mcp.CallToolRequest, in GetPRsI
 	if err != nil {
 		return nil, model.PRResult{}, err
 	}
-	out, err = collectPRs(ctx, h.cfg, q, h.report())
+	cctx, end := h.begin(ctx, call)
+	defer end()
+	out, err = collectPRs(cctx, h.cfg, q, h.report())
+	if err != nil && out.SchemaVersion != "" && deadlineHit(cctx) {
+		out.Truncated = true
+		out.Disclosures = append(out.Disclosures, h.deadlinePRDisclosure())
+		err = nil
+	}
+	err = deadlineCause(cctx, err)
 	if out.SchemaVersion == "" {
 		return nil, out, err
 	}

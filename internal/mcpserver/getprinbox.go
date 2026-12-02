@@ -32,7 +32,7 @@ var collectPRInbox = func(ctx context.Context, cfg config.Config, q model.PRInbo
 	return c.CollectPRInbox(ctx, q)
 }
 
-func (h *handler) getPRInbox(ctx context.Context, _ *mcp.CallToolRequest, in GetPRInboxInput) (res *mcp.CallToolResult, out model.PRInboxResult, err error) {
+func (h *handler) getPRInbox(ctx context.Context, call *mcp.CallToolRequest, in GetPRInboxInput) (res *mcp.CallToolResult, out model.PRInboxResult, err error) {
 	defer func() {
 		if recover() != nil {
 			res = errorResult(fmt.Errorf("get_pr_inbox: internal error"))
@@ -44,7 +44,15 @@ func (h *handler) getPRInbox(ctx context.Context, _ *mcp.CallToolRequest, in Get
 	if err != nil {
 		return nil, model.PRInboxResult{}, err
 	}
-	out, err = collectPRInbox(ctx, h.cfg, q, h.report())
+	cctx, end := h.begin(ctx, call)
+	defer end()
+	out, err = collectPRInbox(cctx, h.cfg, q, h.report())
+	if err != nil && out.SchemaVersion != "" && deadlineHit(cctx) {
+		out.Truncated = true
+		out.Disclosures = append(out.Disclosures, h.deadlinePRDisclosure())
+		err = nil
+	}
+	err = deadlineCause(cctx, err)
 	if out.SchemaVersion == "" {
 		return nil, out, err
 	}
