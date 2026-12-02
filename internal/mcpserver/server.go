@@ -11,6 +11,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/skaphos/sting/config"
+	"github.com/skaphos/sting/internal/buildinfo"
 	"github.com/skaphos/sting/internal/commitclient"
 	"github.com/skaphos/sting/internal/render"
 	"github.com/skaphos/sting/model"
@@ -29,7 +30,7 @@ type GetCommitsInput struct {
 	Since        string   `json:"since,omitempty" jsonschema:"start of window, RFC3339 or YYYY-MM-DD; if omitted, window is used"`
 	Until        string   `json:"until,omitempty" jsonschema:"end of window, RFC3339 or YYYY-MM-DD; defaults to now"`
 	Window       string   `json:"window,omitempty" jsonschema:"look-back window when since is omitted, e.g. 7d, 2w, 48h; defaults to the server default"`
-	Scope        string   `json:"scope,omitempty" jsonschema:"discovery scope: search (author search; global/public-only unless scoped by org or repos), repos (explicit repo list), or org (enumerate an org's repos; most complete for private orgs)"`
+	Scope        string   `json:"scope,omitempty" jsonschema:"discovery scope: search (author search; global/public-only unless scoped by org or repos), repos (explicit repo list), or org (enumerate an org's repos). Prefer search with org for \"my work in this org\": about 1-10 requests, default-branch commits, up to 1000 matches. repos costs at least 1 request per repo; org costs at least 1 request per repo pushed inside the window, so use it only when search reports incomplete or capped results"`
 	Repos        []string `json:"repos,omitempty" jsonschema:"repository/project targets; required for scope=repos, and narrows GitHub scope=search to those repos (incl. private with access)"`
 	Org          string   `json:"org,omitempty" jsonschema:"organization or GitLab group; required for scope=org, and scopes GitHub scope=search into that org (reaches private repos the token can access)"`
 	IncludeStats *bool    `json:"include_stats,omitempty" jsonschema:"fetch per-commit line additions/deletions; GitHub uses extra API calls, GitLab uses commit-list stats"`
@@ -37,8 +38,8 @@ type GetCommitsInput struct {
 	IncludeDiffs *bool    `json:"include_diffs,omitempty" jsonschema:"opt in to bounded patch text for changed files; defaults to false, implies include_files, and uses extra API calls and tokens"`
 	MaxDiffBytes int      `json:"max_diff_bytes,omitempty" jsonschema:"per-commit patch byte cap when include_diffs is true; defaults to server config"`
 	MaxCommits   *int     `json:"max_commits,omitempty" jsonschema:"cap returned commits for this call; defaults to server config, set 0 only for an intentional exhaustive scan"`
-	MaxRequests  *int     `json:"max_requests,omitempty" jsonschema:"cap provider requests for this call; defaults to the server default of 500; set 0 only for an intentional uncapped run"`
-	IncludePRs   *bool    `json:"include_prs,omitempty" jsonschema:"also discover commits on open pull-request branches (scope=repos or org, GitHub only); finds unmerged work that commit search and branch listing miss, at the cost of extra API calls"`
+	MaxRequests  *int     `json:"max_requests,omitempty" jsonschema:"cap provider requests for this call; defaults to the server default of 500; set 0 only for an intentional uncapped run. Reaching the cap stops gathering and returns what was collected, marked incomplete: narrow the window, switch to scope=search with org, or raise max_requests"`
+	IncludePRs   *bool    `json:"include_prs,omitempty" jsonschema:"also discover commits on open pull-request branches (scope=repos or org, GitHub only); finds unmerged work that commit search and branch listing miss, at the cost of extra requests per repo"`
 }
 
 // handler holds the dependencies shared across tool calls.
@@ -46,6 +47,8 @@ type handler struct {
 	cfg config.Config
 	// diag receives per-call credential reports; nil keeps the server silent.
 	diag io.Writer
+	// serverVersion is the version advertised in the MCP initialize response.
+	serverVersion string
 }
 
 // report returns the option that sends one tool call's credential report to
@@ -56,6 +59,24 @@ func (h *handler) report() commitclient.Option {
 
 // Option configures New.
 type Option func(*handler)
+
+// WithVersion sets the server version reported to MCP clients. When unset the
+// version is resolved from the Go toolchain's build metadata.
+func WithVersion(v string) Option {
+	return func(h *handler) { h.serverVersion = v }
+}
+
+// version returns the configured server version, falling back to build
+// metadata, and finally to "unknown" so the field is never empty.
+func (h *handler) version() string {
+	if h.serverVersion != "" {
+		return h.serverVersion
+	}
+	if v := buildinfo.Resolve("", "", "").Version; v != "" {
+		return v
+	}
+	return "unknown"
+}
 
 // WithDiagnostics sends one credential report line per tool call to w. It must
 // be stderr (or a test buffer), never stdout: stdout is the protocol stream.
@@ -87,7 +108,10 @@ func toolDefinitions() []toolDefinition {
 				Name: "get_commits",
 				Description: "Retrieve a GitHub or GitLab user's commits over a time window. " +
 					"Returns the commits as structured data plus a Markdown summary so " +
-					"you can describe what the person has been working on.",
+					"you can describe what the person has been working on. " +
+					"For one person's work in an org, use scope=search with org (about 1-10 requests); " +
+					"scope=org costs at least one request per recently pushed repo and more with include_prs. " +
+					"max_requests (default 500) caps provider requests; a stop returns partial results marked incomplete.",
 				// The tool only reads from provider APIs; it never mutates anything.
 				// OpenWorldHint is true because it reaches an external service.
 				Annotations: &mcp.ToolAnnotations{
@@ -107,7 +131,8 @@ func toolDefinitions() []toolDefinition {
 					"set derived from comparing the window's boundary states, and a cost report. " +
 					"Designed to stay cheap: the request count does not grow per commit. Use this " +
 					"instead of get_commits with include_diffs when you want a repository's story " +
-					"rather than one person's commits.",
+					"rather than one person's commits. Cost is a handful of requests; max_requests " +
+					"(default 500) caps provider requests, and a stop returns partial results marked incomplete.",
 				Annotations: &mcp.ToolAnnotations{
 					ReadOnlyHint:  true,
 					OpenWorldHint: boolPtr(true),
@@ -118,11 +143,11 @@ func toolDefinitions() []toolDefinition {
 			},
 		},
 		{
-			tool:     &mcp.Tool{Name: "get_prs", Description: "Report GitHub PR opening, merging, and unmerged-closure actions within an inclusive window. Search requires an author; repos/org may omit it. Defaults to all current states and all drafts. Uses budgeted lifecycle history and discloses coverage gaps. Unrestricted search is public-only. Use get_pr_inbox for current work without a date cutoff. No optional detail enrichment or mutations.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(true)}},
+			tool:     &mcp.Tool{Name: "get_prs", Description: "Report GitHub PR opening, merging, and unmerged-closure actions within an inclusive window. Search requires an author; repos/org may omit it. Defaults to all current states and all drafts. Uses budgeted lifecycle history and discloses coverage gaps. Unrestricted search is public-only. Cost: scope=search with org (default for one author in an org) takes about 1-10 search requests; scope=org lists every org repo (at least 1 request per repo); either adds about 1 lifecycle-history request per PR found. max_requests (default 500) caps requests; a stop returns partial results with a request-budget disclosure: narrow the window or use search with org. Use get_pr_inbox for current work without a date cutoff. No optional detail enrichment or mutations.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(true)}},
 			register: func(server *mcp.Server, tool *mcp.Tool, h *handler) { mcp.AddTool(server, tool, h.getPRs) },
 		},
 		{
-			tool:     &mcp.Tool{Name: "get_pr_inbox", Description: "Find current open GitHub PRs authored by, assigned to, or directly requesting review from one user, without an age cutoff. Defaults to sting's authenticated user; drafts included. Team-only requests do not qualify. Search/repos/org scopes, bounded discovery and explicit incomplete evidence. Unrestricted search is public-only. No date/state/author/role inputs: use get_prs for activity during a window. Read-only summary; no provider actions.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(true)}},
+			tool:     &mcp.Tool{Name: "get_pr_inbox", Description: "Find current open GitHub PRs authored by, assigned to, or directly requesting review from one user, without an age cutoff. Defaults to sting's authenticated user; drafts included. Team-only requests do not qualify. Search/repos/org scopes, bounded discovery and explicit incomplete evidence. Unrestricted search is public-only. Cost: scope=search takes a few search requests; repos and org take at least 1 request per repo (org lists every org repo), so prefer search with org. max_requests (default 500) caps requests; a stop returns partial results marked incomplete. No date/state/author/role inputs: use get_prs for activity during a window. Read-only summary; no provider actions.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(true)}},
 			register: func(server *mcp.Server, tool *mcp.Tool, h *handler) { mcp.AddTool(server, tool, h.getPRInbox) },
 		},
 	}
@@ -144,7 +169,7 @@ func New(cfg config.Config, opts ...Option) (*mcp.Server, error) {
 
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "sting",
-		Version: "0.1.0",
+		Version: h.version(),
 	}, nil)
 
 	for _, def := range toolDefinitions() {

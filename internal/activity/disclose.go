@@ -164,7 +164,7 @@ func BudgetBounded(consumed, ceiling int) model.Disclosure {
 		Kind: model.DisclosureBudgetBounded,
 		Reason: fmt.Sprintf("The request ceiling of %d was reached after %d requests, so gathering "+
 			"stopped early. What had been collected is reported.", ceiling, consumed),
-		NextAction: "Raise --max-requests, or narrow the window to fit the current ceiling.",
+		NextAction: "Raise max_requests (--max-requests on the CLI), narrow the window, or, when gathering one author's commits across an org, use search scope with an org, which needs far fewer requests.",
 	}
 }
 
@@ -193,6 +193,6 @@ func EnrichmentPartial(delivered, requested int) model.Disclosure {
 		Reason: fmt.Sprintf("Per-commit detail was requested for %d commits but only %d could be "+
 			"fully fetched before gathering stopped. Paths touched only by the remaining "+
 			"commits carry inferred attribution at best.", requested, delivered),
-		NextAction: "Retry after resolving the stop; raise --max-requests if the request ceiling was reached.",
+		NextAction: "Retry after resolving the stop; raise max_requests (--max-requests on the CLI) if the request ceiling was reached.",
 	}
 }

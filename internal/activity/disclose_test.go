@@ -234,6 +234,16 @@ func TestBudgetBoundedReportsTheNumbers(t *testing.T) {
 	}
 }
 
+func TestBudgetBoundedNextActionWorksForCLIAndMCPCallers(t *testing.T) {
+	t.Parallel()
+	got := activity.BudgetBounded(37, 40).NextAction
+	for _, want := range []string{"max_requests", "--max-requests", "narrow the window", "search scope"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("next action omits %q: %q", want, got)
+		}
+	}
+}
+
 func TestQuotaExhaustedIncludesResetWhenKnown(t *testing.T) {
 	t.Parallel()
 	withReset := activity.QuotaExhausted("2026-07-25T14:32:00Z")
