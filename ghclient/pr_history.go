@@ -220,8 +220,35 @@ func selectedPRMatches(matches []model.PRMatch, q model.PRQuery) []model.PRMatch
 func prBeforeWindow(p model.PullRequest, q model.PRQuery) bool {
 	return p.UpdatedAt != nil && p.UpdatedAt.Before(q.Since)
 }
+
+// prClosedBeforeWindow reports records whose own fields place every lifecycle
+// occurrence before the window. closed_at is the latest closure and GitHub
+// clears it on reopening, and a merged PR cannot be reopened, so a record that
+// is currently closed or merged with both times before the window start was
+// opened, closed, and merged only before it. Unlike prBeforeWindow this needs
+// no inference about updated_at, so it also covers records commented on or
+// relabelled after closing. The updated basis is excluded because its match is
+// updated_at itself, which can still fall inside the window.
+func prClosedBeforeWindow(p model.PullRequest, q model.PRQuery) bool {
+	if q.TimeBasis == model.PRTimeUpdated || p.State != nil && *p.State == model.PRStateOpen {
+		return false
+	}
+	var last *time.Time
+	for _, at := range []*time.Time{p.ClosedAt, p.MergedAt} {
+		if at != nil && (last == nil || at.After(*last)) {
+			last = at
+		}
+	}
+	return last != nil && last.Before(q.Since)
+}
+
+// prHistoryNeeded reports whether lifecycle events can change the selected
+// matches or the current state. Under the merged basis a record that is known
+// to be open or closed without merging has no merge to find, so only a missing
+// or merged-without-time state still needs history.
 func prHistoryNeeded(p model.PullRequest, q model.PRQuery) bool {
-	return q.TimeBasis == model.PRTimeAny || q.TimeBasis == model.PRTimeClosed || (q.TimeBasis == model.PRTimeMerged && p.MergedAt == nil) || (q.State != model.PRStateAll && p.State == nil)
+	mergeUnknown := p.MergedAt == nil && (p.State == nil || *p.State == model.PRStateMerged)
+	return q.TimeBasis == model.PRTimeAny || q.TimeBasis == model.PRTimeClosed || (q.TimeBasis == model.PRTimeMerged && mergeUnknown) || (q.State != model.PRStateAll && p.State == nil)
 }
 func prFilter(p model.PullRequest, q model.PRQuery) (matches, known bool) {
 	if p.CreatedAt != nil && p.CreatedAt.After(q.Until) {

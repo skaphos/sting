@@ -272,6 +272,9 @@ func (s *prSession) activityPage(ctx context.Context, q model.PRQuery, page []mo
 			s.beforeWindow++
 			continue
 		}
+		if prClosedBeforeWindow(p, q) {
+			continue
+		}
 		match, known := prFilter(p, q)
 		if known && !match {
 			continue

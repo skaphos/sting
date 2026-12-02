@@ -569,7 +569,9 @@ request costs, and separate discovery/evidence completeness. Defaults are 100 PR
 budgeted requests per candidate whose record could still hold an in-window action; a PR last
 updated before the window is skipped without a request, because opening, merging, closing, and
 reopening each advance that timestamp. Runs that skip records this way say so, and how many,
-in a `history-bounded` disclosure. Optional PR details, diffs, and checks are not fetched.
+in a `history-bounded` disclosure. A PR closed or merged before the window start is also
+skipped without a request under every time basis except `updated`, and under `--time-basis
+merged` a PR known to be open or closed without merging needs no history. Optional PR details, diffs, and checks are not fetched.
 Every disclosure carries a `next_action` when a safe one exists, and unavailable optional
 metadata is summarized once per field set, with per-record detail in each `missing_fields`.
 Unrestricted search is public-only and subject to GitHub search coverage limits. Use
