@@ -23,9 +23,12 @@ type prSession struct {
 	client       *Client
 	missingMeta  map[string]int
 	beforeWindow int
-	counts       model.PRCostReport
-	coverage     model.PRCoverage
-	disclosures  []model.PRDisclosure
+	// discoveryBounded records that discovery itself, not only history, relied
+	// on the prBeforeWindow invariant to leave stale records unread.
+	discoveryBounded bool
+	counts           model.PRCostReport
+	coverage         model.PRCoverage
+	disclosures      []model.PRDisclosure
 }
 
 func (c *Client) newPRSession(limit int) (*prSession, error) {
@@ -284,8 +287,19 @@ func prMissing(p model.PullRequest) (model.PullRequest, bool) {
 // listPRPages preserves already processed pages on errors; complete means the
 // provider's pagination was exhausted, not merely that the result cap was met.
 func (s *prSession) listPRPages(ctx context.Context, repo, state string, process func([]model.PullRequest) error, stop func() bool) (bool, error) {
+	return s.listPRPagesSince(ctx, repo, state, time.Time{}, process, stop)
+}
+
+// listPRPagesSince lists by most recent update when since is set and stops once
+// a page reaches a record last updated before it: by the prBeforeWindow
+// invariant no later page can hold an in-window action, so the listing is
+// complete there. A zero since keeps the creation-ordered full listing.
+func (s *prSession) listPRPagesSince(ctx context.Context, repo, state string, since time.Time, process func([]model.PullRequest) error, stop func() bool) (bool, error) {
 	owner, name, _ := splitRepo(repo)
 	opts := &github.PullRequestListOptions{State: state, Sort: "created", Direction: "desc", ListOptions: github.ListOptions{Page: 1, PerPage: s.client.perPage}}
+	if !since.IsZero() {
+		opts.Sort = "updated"
+	}
 	for pages := 0; ; pages++ {
 		if pages >= maxPages {
 			s.discoveryGap("pagination-limit", "Repository PR pagination safety limit reached.", repo)
@@ -325,6 +339,12 @@ func (s *prSession) listPRPages(ctx context.Context, repo, state string, process
 			return false, err
 		}
 		if resp == nil || resp.NextPage == 0 {
+			return true, nil
+		}
+		if !since.IsZero() && slices.ContainsFunc(raw, func(r *github.PullRequest) bool {
+			return r != nil && r.UpdatedAt != nil && r.UpdatedAt.Before(since)
+		}) {
+			s.discoveryBounded = true
 			return true, nil
 		}
 		if stop() {

@@ -20,15 +20,22 @@ import (
 func TestPRActivitySkipsHistoryForRecordsBeforeWindow(t *testing.T) {
 	const total = 600
 	events := 0
+	listed := []int{}
 	f := newPRFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/pulls") {
+			if got := r.URL.Query().Get("sort") + " " + r.URL.Query().Get("direction"); got != "updated desc" {
+				t.Errorf("listing order = %q, want updated desc", got)
+			}
 			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 			if page == 0 {
 				page = 1
 			}
+			listed = append(listed, page)
 			items := []any{}
 			for i := 0; i < 100; i++ {
-				n := (page-1)*100 + i + 1
+				// Served most recently updated first, as sort=updated
+				// returns them: the in-window PR leads the first page.
+				n := total - ((page-1)*100 + i)
 				p := prPayload(n)
 				p["created_at"] = fmt.Sprintf("2024-01-01T00:%02d:00Z", 59-(n%60))
 				p["updated_at"] = "2024-02-01T00:00:00Z"
@@ -71,9 +78,14 @@ func TestPRActivitySkipsHistoryForRecordsBeforeWindow(t *testing.T) {
 	if got.Truncated || !got.Coverage.DiscoveryComplete || !got.Coverage.EvidenceComplete {
 		t.Fatalf("complete collection reported as partial: %+v", got.Coverage)
 	}
-	// Six listing pages plus one lifecycle read for the single live candidate.
-	if events != 1 || got.Cost.HistoryRequests != 1 || got.Cost.Consumed != 7 {
-		t.Fatalf("stale records cost lifecycle requests: events=%d cost=%+v", events, got.Cost)
+	// One listing page plus one lifecycle read for the single live candidate:
+	// the first page already reaches records updated before the window, so
+	// the five pages behind it are never requested.
+	if len(listed) != 1 || listed[0] != 1 {
+		t.Fatalf("listing paged past the window start: pages=%v", listed)
+	}
+	if events != 1 || got.Cost.HistoryRequests != 1 || got.Cost.Consumed != 2 {
+		t.Fatalf("stale records cost requests: events=%d cost=%+v", events, got.Cost)
 	}
 	// The bound rests on an inference about update timestamps, so the report
 	// states that it was applied and to how many records (research R2).
@@ -81,7 +93,7 @@ func TestPRActivitySkipsHistoryForRecordsBeforeWindow(t *testing.T) {
 	for _, d := range got.Disclosures {
 		if d.Kind == "history-bounded" {
 			bounded++
-			if !strings.Contains(d.Reason, fmt.Sprintf("%d record(s)", total-1)) {
+			if !strings.Contains(d.Reason, "99 record(s)") || !strings.Contains(d.Reason, "Discovery did not read") {
 				t.Errorf("history bound not quantified: %q", d.Reason)
 			}
 		}
