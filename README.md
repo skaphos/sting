@@ -18,8 +18,8 @@ PR work. Return structured evidence to an LLM agent or a terminal.
   with your agent runtimes (Claude Code, Codex, OpenCode, Grok).
 
 Configuration is resolved with [viper] (`defaults < config file < env < flags`),
-so dedicated read-only PATs can live in sting's own config instead of relying on
-ambient provider tokens.
+so dedicated PATs (ideally fine-grained, read-only) can live in sting's own
+config instead of relying on ambient provider tokens.
 
 ## Install
 
@@ -129,6 +129,15 @@ sting auth gitlab --hostname gitlab.example.com --client-id <YOUR_ID>
 sting auth login github
 sting auth login gitlab
 ```
+
+> **GitHub token permissions.** sting only reads data, but the GitHub OAuth login
+> requests the classic `repo` scope, which is the narrowest classic scope that
+> reaches private repositories and which also grants **write** access that sting
+> never uses. If you want least privilege, use a **fine-grained personal access
+> token** with read-only repository permissions instead (Metadata, Contents, and
+> Pull requests, all set to Read) through the dedicated-token path (`STING_TOKEN`,
+> `--token`, or `token` in the config file). See
+> [Scopes Sting Needs](docs/oauth-app-registration.md#scopes-sting-needs).
 
 After authenticating you can check status or log out:
 
