@@ -13,15 +13,25 @@ import (
 	"github.com/skaphos/sting/model"
 )
 
-type prVerification struct {
-	facts    map[string]model.PullRequest
-	complete bool
+// prInboxStream is one relationship search. The qualifier that produced a hit
+// is the evidence for that relationship, so no repository listing is needed.
+type prInboxStream struct {
+	role             model.PRRelationship
+	query            string
+	page, iterations int
+	done, lossy      bool
 }
+
 type prInboxCollector struct {
-	s        *prSession
-	q        model.PRInboxQuery
-	entries  map[string]model.PRInboxEntry
-	verified map[string]*prVerification
+	s       *prSession
+	q       model.PRInboxQuery
+	entries map[string]model.PRInboxEntry
+	// direct is true when the review stream matches direct user requests only.
+	// Otherwise review hits wait in pending until the PR record confirms them.
+	direct     bool
+	pending    map[string]bool
+	confirmed  map[string]bool
+	exhaustive map[model.PRRelationship]bool
 }
 
 // CollectPRInbox gathers current personal work without an activity window.
@@ -34,7 +44,9 @@ func (c *Client) CollectPRInbox(ctx context.Context, q model.PRInboxQuery) (mode
 		return model.PRInboxResult{}, err
 	}
 	result := model.PRInboxResult{SchemaVersion: model.PRInboxSchemaVersion, Workflow: "pr-inbox", Provider: model.ProviderGitHub, GeneratedAt: time.Now().UTC(), Query: q, PRs: []model.PRInboxEntry{}}
-	s.selectionNotes(q.Scope, q.Repos, q.Org)
+	// Every inbox scope is discovered through relationship search; repos and
+	// org scopes only add repo:/org: qualifiers.
+	s.selectionNotes(model.ScopeSearch, q.Repos, q.Org)
 	if q.User == "" {
 		var user *github.User
 		err = s.do("identity", func() error { var e error; user, _, e = s.client.gh.Users.Get(ctx, ""); return e })
@@ -54,29 +66,15 @@ func (c *Client) CollectPRInbox(ctx context.Context, q model.PRInboxQuery) (mode
 		}
 	}
 	result.Query = q
-	collector := &prInboxCollector{s: s, q: q, entries: map[string]model.PRInboxEntry{}, verified: map[string]*prVerification{}}
+	collector := &prInboxCollector{s: s, q: q, entries: map[string]model.PRInboxEntry{}, direct: q.IdentitySource == "authenticated", pending: map[string]bool{}, confirmed: map[string]bool{}, exhaustive: map[model.PRRelationship]bool{}}
 	if err == nil {
-		if q.Scope == model.ScopeSearch {
-			err = collector.search(ctx)
-		} else {
-			err = s.walkPRRepos(ctx, q.Scope, q.Repos, q.Org, func(repo string) error {
-				_, e := s.listPRPages(ctx, repo, "open", func(page []model.PullRequest) error {
-					for _, p := range page {
-						collector.admit(p, false)
-					}
-					return nil
-				}, collector.full)
-				return e
-			}, collector.full)
+		err = collector.search(ctx)
+		if err == nil {
+			err = collector.confirm(ctx)
 		}
 	}
 	err = s.stop(err, "collect PR inbox", "")
-	for _, entry := range collector.entries {
-		if !entry.ReasonsComplete {
-			s.gap("reasons-incomplete", "Personal relationships could not all be verified.", entry.PR.Repo, entry.PR.Number)
-		}
-		result.PRs = append(result.PRs, entry)
-	}
+	result.PRs = collector.finish()
 	slices.SortFunc(result.PRs, func(a, b model.PRInboxEntry) int { return comparePR(a.PR, b.PR) })
 	s.finish()
 	result.Count = len(result.PRs)
@@ -119,186 +117,177 @@ func inboxReasons(p model.PullRequest, user string) ([]model.PRRelationship, boo
 	}
 	return reasons, p.Author != "" && p.Assignees != nil && p.RequestedReviewers != nil
 }
-func (i *prInboxCollector) admit(p model.PullRequest, search bool) {
-	if !prTargetMatch(p.Repo, i.q.Repos, i.q.Org) {
-		return
+
+// orderedReasons returns the union of reason sets in the fixed relationship order.
+func orderedReasons(sets ...[]model.PRRelationship) []model.PRRelationship {
+	out := []model.PRRelationship{}
+	for _, r := range []model.PRRelationship{model.PRAuthored, model.PRAssigned, model.PRReviewRequested} {
+		if slices.ContainsFunc(sets, func(set []model.PRRelationship) bool { return slices.Contains(set, r) }) {
+			out = append(out, r)
+		}
 	}
+	return out
+}
+func (i *prInboxCollector) selected(p model.PullRequest) bool {
+	return (p.State == nil || *p.State == model.PRStateOpen) && (i.q.Draft == model.PRDraftAll || p.Draft == nil || *p.Draft == (i.q.Draft == model.PRDraftOnly))
+}
+
+// hit admits a search candidate. The stream's qualifier proves its relationship;
+// the payload's author and assignees can add the others. A broad review-requested
+// hit (which also matches team requests) is held pending direct confirmation.
+func (i *prInboxCollector) hit(p model.PullRequest, role model.PRRelationship) {
 	id := prIdentity(p)
-	if p.State != nil && *p.State != model.PRStateOpen {
+	if !i.selected(p) {
 		delete(i.entries, id)
+		delete(i.pending, id)
 		return
 	}
-	if i.q.Draft != model.PRDraftAll && p.Draft != nil && (*p.Draft != (i.q.Draft == model.PRDraftOnly)) {
-		delete(i.entries, id)
-		return
-	}
-	reasons, complete := inboxReasons(p, i.q.User)
-	known := p.State != nil && (i.q.Draft == model.PRDraftAll || p.Draft != nil)
-	if !known {
+	if p.State == nil || (i.q.Draft != model.PRDraftAll && p.Draft == nil) {
 		i.s.gap("reasons-incomplete", "Current state or draft selection is unverified.", p.Repo, p.Number)
 		return
 	}
-	if len(reasons) == 0 {
-		if !complete {
-			i.s.gap("reasons-incomplete", "Candidate relationships are unavailable.", p.Repo, p.Number)
-		}
-		delete(i.entries, id)
-		return
+	payload, _ := inboxReasons(p, i.q.User)
+	proven := []model.PRRelationship{role}
+	pending := false
+	if role == model.PRReviewRequested && !i.direct {
+		proven, pending = nil, true
 	}
-	if _, exists := i.entries[id]; !exists && i.full() {
+	old, exists := i.entries[id]
+	if !exists && i.full() {
 		i.s.discoveryGap("result-limit", "PR ceiling leaves matching personal work uncollected.", p.Repo)
 		return
 	}
-	i.entries[id] = model.PRInboxEntry{PR: p, Reasons: reasons, ReasonsComplete: complete && !search}
-	i.s.missingMetadata(p)
+	reasons := orderedReasons(old.Reasons, payload, proven)
+	if exists {
+		// Keep the first record; later streams add reasons, not fresher facts.
+		p = old.PR
+	}
+	i.entries[id] = model.PRInboxEntry{PR: p, Reasons: reasons}
+	if pending {
+		i.pending[id] = true
+	}
 }
 func (i *prInboxCollector) changed(p model.PullRequest) {
-	i.s.gap("provider-changed", "Repository verification contradicts search evidence; no transactional snapshot is claimed.", p.Repo, p.Number)
+	i.s.gap("provider-changed", "The PR record contradicts search evidence; no transactional snapshot is claimed.", p.Repo, p.Number)
 }
-func (i *prInboxCollector) reconcile(p model.PullRequest) {
-	id := prIdentity(p)
-	old, exists := i.entries[id]
-	if exists {
-		before := old.Reasons
-		// A missing field is not negative evidence. Keep only uncontradicted proof.
-		merged := p
-		if merged.Author == "" {
-			merged.Author = old.PR.Author
-		}
-		if merged.Assignees == nil {
-			merged.Assignees = old.PR.Assignees
-		}
-		if merged.RequestedReviewers == nil {
-			merged.RequestedReviewers = old.PR.RequestedReviewers
-		}
-		if merged.State == nil {
-			merged.State = old.PR.State
-		}
-		if merged.Draft == nil {
-			merged.Draft = old.PR.Draft
-		}
-		after, _ := inboxReasons(merged, i.q.User)
-		contradiction := slices.ContainsFunc(before, func(r model.PRRelationship) bool { return !slices.Contains(after, r) }) || (merged.State != nil && *merged.State != model.PRStateOpen) || (i.q.Draft != model.PRDraftAll && merged.Draft != nil && (*merged.Draft != (i.q.Draft == model.PRDraftOnly)))
-		if contradiction {
-			i.changed(p)
-		}
-		i.admit(merged, false)
-		_, complete := inboxReasons(p, i.q.User)
-		if entry, ok := i.entries[id]; ok && !complete {
-			entry.ReasonsComplete = false
-			i.entries[id] = entry
-		}
-		return
+
+// confirm reads each pending review candidate once to separate direct review
+// requests from team-only ones. Cost scales with review hits, not with the open
+// PRs of their repositories. A stop leaves the remaining candidates in place.
+func (i *prInboxCollector) confirm(ctx context.Context) error {
+	ids := []string{}
+	for id := range i.pending {
+		ids = append(ids, id)
 	}
-	i.admit(p, false)
-}
-func verificationFacts(p model.PullRequest) model.PullRequest {
-	return model.PullRequest{Repo: p.Repo, Number: p.Number, Author: p.Author, State: p.State, Draft: p.Draft, Assignees: p.Assignees, RequestedReviewers: p.RequestedReviewers}
-}
-func (i *prInboxCollector) verify(ctx context.Context, repo string) error {
-	v := &prVerification{facts: map[string]model.PullRequest{}}
-	i.verified[strings.ToLower(repo)] = v
-	i.s.note("visibility", "Discovery method: search+repo-listing; repository verification may establish additional personal matches.", repo, 0)
-	complete, err := i.s.listPRPages(ctx, repo, "open", func(page []model.PullRequest) error {
-		for _, p := range page {
-			v.facts[prIdentity(p)] = verificationFacts(p)
-			i.reconcile(p)
-		}
-		return nil
-	}, i.full)
-	v.complete = complete && err == nil
-	if i.s.publicOnly && i.s.privateRepos[strings.ToLower(repo)] {
-		for id, entry := range i.entries {
-			if strings.EqualFold(entry.PR.Repo, repo) {
-				i.changed(entry.PR)
-				delete(i.entries, id)
+	slices.Sort(ids)
+	for _, id := range ids {
+		entry := i.entries[id]
+		owner, name, _ := splitRepo(entry.PR.Repo)
+		var raw *github.PullRequest
+		err := i.s.do("discovery", func() error {
+			var e error
+			raw, _, e = i.s.client.gh.PullRequests.Get(ctx, owner, name, entry.PR.Number)
+			return e
+		})
+		if err != nil {
+			if reason, skip := skipRepoReason(err); skip {
+				i.s.gap("reasons-incomplete", "PR record unreadable during review-request confirmation: "+reason+".", entry.PR.Repo, entry.PR.Number)
+				continue
 			}
+			return &prFailure{op: "read PR " + entry.PR.Repo, cause: err}
 		}
-	}
-	if v.complete {
-		for id, entry := range i.entries {
-			if strings.EqualFold(entry.PR.Repo, repo) {
-				if _, seen := v.facts[id]; !seen {
-					i.changed(entry.PR)
-					delete(i.entries, id)
-				}
-			}
+		p, ok := fromPR(raw, entry.PR.Repo)
+		if !ok {
+			i.s.gap("metadata-unavailable", "PR record has an invalid identity.", entry.PR.Repo, entry.PR.Number)
+			continue
 		}
-	} else {
-		i.s.gap("reasons-incomplete", "Repository verification did not finish; absence is not proof of removal.", repo, 0)
-		for id, entry := range i.entries {
-			if strings.EqualFold(entry.PR.Repo, repo) {
-				if _, seen := v.facts[id]; !seen {
-					entry.ReasonsComplete = false
-					i.entries[id] = entry
-				}
-			}
+		delete(i.pending, id)
+		if i.s.publicOnly && raw.Base != nil && raw.Base.Repo != nil && raw.Base.Repo.GetPrivate() {
+			i.s.discoveryGap("provider-changed", "Repository is private during confirmation and is excluded by public-only selection.", p.Repo)
+			delete(i.entries, id)
+			continue
 		}
-	}
-	return err
-}
-func (i *prInboxCollector) searchHit(p model.PullRequest) {
-	v, verified := i.verified[strings.ToLower(p.Repo)]
-	if !verified {
-		i.admit(p, true)
-		return
-	}
-	id := prIdentity(p)
-	fact, seen := v.facts[id]
-	if !seen {
-		if v.complete {
+		if p.State == nil || !i.selected(p) {
 			i.changed(p)
 			delete(i.entries, id)
+			continue
+		}
+		// The PR record outranks search evidence for every field it carries.
+		// A field it omits is not negative evidence, so search proof survives.
+		record, complete := inboxReasons(p, i.q.User)
+		kept := []model.PRRelationship{}
+		if p.Author == "" && slices.Contains(entry.Reasons, model.PRAuthored) {
+			kept = append(kept, model.PRAuthored)
+		}
+		if p.Assignees == nil && slices.Contains(entry.Reasons, model.PRAssigned) {
+			kept = append(kept, model.PRAssigned)
+		}
+		reasons := orderedReasons(record, kept)
+		if slices.ContainsFunc(entry.Reasons, func(r model.PRRelationship) bool { return !slices.Contains(reasons, r) }) {
+			i.changed(p)
+		}
+		if len(reasons) == 0 {
+			// A team-only or withdrawn request is not a personal relationship.
+			delete(i.entries, id)
+			continue
+		}
+		i.confirmed[id] = complete
+		i.entries[id] = model.PRInboxEntry{PR: p, Reasons: reasons}
+	}
+	return nil
+}
+
+// finish settles completeness. An unconfirmed review candidate is kept with its
+// search reason rather than dropped, and disclosed as unconfirmed.
+func (i *prInboxCollector) finish() []model.PRInboxEntry {
+	out := []model.PRInboxEntry{}
+	for id, entry := range i.entries {
+		p := entry.PR
+		if complete, ok := i.confirmed[id]; ok {
+			entry.ReasonsComplete = complete
 		} else {
-			i.admit(p, true)
+			has := func(r model.PRRelationship) bool { return slices.Contains(entry.Reasons, r) }
+			authored := has(model.PRAuthored) || p.Author != "" || i.exhaustive[model.PRAuthored]
+			assigned := has(model.PRAssigned) || p.Assignees != nil || i.exhaustive[model.PRAssigned]
+			review := !i.pending[id] && (has(model.PRReviewRequested) || i.exhaustive[model.PRReviewRequested])
+			entry.ReasonsComplete = authored && assigned && review
 		}
-		return
-	}
-	before, _ := inboxReasons(p, i.q.User)
-	if fact.Author != "" {
-		p.Author = fact.Author
-	}
-	if fact.Assignees != nil {
-		p.Assignees = fact.Assignees
-	}
-	if fact.RequestedReviewers != nil {
-		p.RequestedReviewers = fact.RequestedReviewers
-	}
-	if fact.State != nil {
-		p.State = fact.State
-	}
-	if fact.Draft != nil {
-		p.Draft = fact.Draft
-	}
-	after, _ := inboxReasons(p, i.q.User)
-	if slices.ContainsFunc(before, func(r model.PRRelationship) bool { return !slices.Contains(after, r) }) {
-		i.changed(p)
-	}
-	if _, exists := i.entries[id]; !exists {
-		i.admit(p, false)
-		_, known := inboxReasons(fact, i.q.User)
-		if entry, ok := i.entries[id]; ok && !known {
-			entry.ReasonsComplete = false
-			i.entries[id] = entry
+		if i.pending[id] {
+			entry.Reasons = orderedReasons(entry.Reasons, []model.PRRelationship{model.PRReviewRequested})
+			i.s.gap("reasons-incomplete", "Review request found by search was not confirmed as a direct request; it may be a team request.", p.Repo, p.Number)
 		}
+		if !entry.ReasonsComplete {
+			i.s.gap("reasons-incomplete", "Personal relationships could not all be verified.", p.Repo, p.Number)
+		}
+		i.s.missingMetadata(p)
+		out = append(out, entry)
 	}
+	return out
 }
 func (i *prInboxCollector) search(ctx context.Context) error {
-	type stream struct {
-		query            string
-		page, iterations int
-		done             bool
+	review := "review-requested:" + i.q.User
+	if i.direct {
+		// Documented to match only requests made directly to the credential's user.
+		review = "user-review-requested:@me"
 	}
-	streams := []stream{}
-	for _, role := range []string{"author", "assignee", "review-requested"} {
-		queries, err := prSearchChunks("is:pr is:open "+role+":"+i.q.User, i.q.Repos, i.q.Org)
+	streams := []prInboxStream{}
+	for _, s := range []struct {
+		role      model.PRRelationship
+		qualifier string
+	}{{model.PRAuthored, "author:" + i.q.User}, {model.PRAssigned, "assignee:" + i.q.User}, {model.PRReviewRequested, review}} {
+		queries, err := prSearchChunks("is:pr is:open "+s.qualifier, i.q.Repos, i.q.Org)
 		if err != nil {
 			return err
 		}
 		for _, query := range queries {
-			streams = append(streams, stream{query: query, page: 1})
+			streams = append(streams, prInboxStream{role: s.role, query: query, page: 1})
 		}
 	}
+	defer func() {
+		for _, role := range []model.PRRelationship{model.PRAuthored, model.PRAssigned, model.PRReviewRequested} {
+			i.exhaustive[role] = !slices.ContainsFunc(streams, func(st prInboxStream) bool { return st.role == role && (!st.done || st.lossy) })
+		}
+	}()
 	for {
 		pending := false
 		for n := range streams {
@@ -312,30 +301,25 @@ func (i *prInboxCollector) search(ctx context.Context) error {
 				return nil
 			}
 			st.iterations++
+			first := len(i.s.disclosures)
 			page, next, err := i.s.searchPage(ctx, st.query, st.page)
 			if err != nil {
 				return err
 			}
-			st.page = next
-			st.done = next == 0
-			repos := []string{}
-			for _, p := range page {
-				if !prTargetMatch(p.Repo, i.q.Repos, i.q.Org) {
-					continue
-				}
-				i.searchHit(p)
-				repo := strings.ToLower(p.Repo)
-				if _, ok := i.verified[repo]; !ok && !slices.Contains(repos, repo) {
-					repos = append(repos, repo)
+			for _, d := range i.s.disclosures[first:] {
+				if d.Kind == "search-capped" || d.Kind == "search-incomplete" || d.Kind == "metadata-unavailable" {
+					st.lossy = true
 				}
 			}
-			for _, repo := range repos {
-				if err = i.verify(ctx, repo); err != nil {
-					return err
+			st.page = next
+			st.done = next == 0
+			for _, p := range page {
+				if prTargetMatch(p.Repo, i.q.Repos, i.q.Org) {
+					i.hit(p, st.role)
 				}
 			}
 			if i.full() {
-				if slices.ContainsFunc(streams, func(s stream) bool { return !s.done }) {
+				if slices.ContainsFunc(streams, func(s prInboxStream) bool { return !s.done }) {
 					i.s.discoveryGap("result-limit", "PR ceiling leaves relationship search streams unexamined.", "")
 				}
 				return nil

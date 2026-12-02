@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,7 +24,11 @@ func TestPRPublicClientIndependentBudgets(t *testing.T) {
 			t.Error("lost read-only dedicated auth")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Link", fmt.Sprintf("<http://%s/api/v3/repos/acme/api/pulls?page=2>; rel=\"next\"", r.Host))
+		w.Header().Set("Link", fmt.Sprintf("<http://%s%s?page=2>; rel=\"next\"", r.Host, r.URL.Path))
+		if strings.HasSuffix(r.URL.Path, "/search/issues") {
+			fmt.Fprint(w, `{"total_count":0,"items":[]}`)
+			return
+		}
 		fmt.Fprint(w, `[]`)
 	}))
 	defer server.Close()
