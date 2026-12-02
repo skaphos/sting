@@ -430,11 +430,21 @@ func (c *Client) listRepos(ctx context.Context, q model.Query) ([]model.Commit, 
 // repo is recorded in the returned skip list and enumeration continues. Global
 // failures (rate limits, auth, server errors) still abort, since continuing
 // would only retrip them on every remaining repo. See skipRepoReason.
+//
+// Repositories are requested most-recently-pushed first, and enumeration stops
+// at the first one whose last push predates the window start: a commit dated
+// inside the window cannot have been pushed before the window opened, and every
+// later repository in that order is older still. Without this an org scan paid
+// at least one request per repository in creation order, so a large org spent
+// its whole request budget on dormant repositories and reported no commits at
+// all. A repository with no push timestamp is scanned rather than assumed stale.
 func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []model.SkippedRepo, error) {
 	if q.Org == "" {
 		return nil, nil, fmt.Errorf("scope %q requires an org", model.ScopeOrg)
 	}
 	opts := &github.RepositoryListByOrgOptions{
+		Sort:        "pushed",
+		Direction:   "desc",
 		ListOptions: github.ListOptions{PerPage: c.perPage},
 	}
 	var (
@@ -454,6 +464,9 @@ func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []
 			owner, repo, ok := splitRepo(full)
 			if !ok {
 				continue
+			}
+			if pushed := r.GetPushedAt(); !pushed.IsZero() && pushed.Before(q.Since) {
+				return out, skipped, nil
 			}
 			repoQuery := remainingQuery(q, len(out))
 			if repoQuery.MaxCommits == 0 && q.MaxCommits > 0 {

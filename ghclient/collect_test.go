@@ -734,3 +734,66 @@ func TestNewPerPageClamping(t *testing.T) {
 		t.Errorf("perPage = %d, want 50", c.perPage)
 	}
 }
+
+// TestCollectScopeOrgStopsAtReposPushedBeforeWindow verifies that an org scan
+// asks for repositories most-recently-pushed first and stops at the first one
+// last pushed before the window opened, instead of spending a request on every
+// dormant repository in the org. A repository without a push timestamp is still
+// scanned, and the page after the stale repository is never fetched.
+func TestCollectScopeOrgStopsAtReposPushedBeforeWindow(t *testing.T) {
+	const repos = `[
+		{"full_name":"skaphos/sting","pushed_at":"2026-05-21T12:00:00Z"},
+		{"full_name":"skaphos/unknown"},
+		{"full_name":"skaphos/dormant","pushed_at":"2024-01-01T00:00:00Z"},
+		{"full_name":"skaphos/older","pushed_at":"2023-01-01T00:00:00Z"}
+	]`
+	var scanned []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/orgs/skaphos/repos"):
+			if got := r.URL.Query().Get("sort"); got != "pushed" {
+				t.Errorf("sort = %q, want pushed", got)
+			}
+			if got := r.URL.Query().Get("direction"); got != "desc" {
+				t.Errorf("direction = %q, want desc", got)
+			}
+			if r.URL.Query().Get("page") == "2" {
+				t.Errorf("org repo pagination should stop at the first repo pushed before the window")
+			}
+			w.Header().Set("Link", `<https://api.github.test/orgs/skaphos/repos?page=2>; rel="next"`)
+			_, _ = w.Write([]byte(repos))
+		case strings.Contains(r.URL.Path, "/repos/skaphos/sting/commits"):
+			scanned = append(scanned, "sting")
+			_, _ = w.Write([]byte(repoCommitsBody))
+		case strings.Contains(r.URL.Path, "/repos/skaphos/unknown/commits"):
+			scanned = append(scanned, "unknown")
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			t.Errorf("unexpected path %q (dormant repos must not be scanned)", r.URL.Path)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL, 50)
+	res, err := c.Collect(context.Background(), model.Query{
+		Author: "octocat",
+		Scope:  model.ScopeOrg,
+		Org:    "skaphos",
+		Since:  time.Date(2026, 5, 20, 0, 0, 0, 0, time.UTC),
+		Until:  time.Date(2026, 5, 22, 0, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if res.Count != 1 || res.Commits[0].SHA != "def456" {
+		t.Fatalf("Count = %d, Commits = %+v, want the one in-window commit", res.Count, res.Commits)
+	}
+	if res.Truncated {
+		t.Error("Truncated = true, want false: pruning dormant repos drops no evidence")
+	}
+	if strings.Join(scanned, ",") != "sting,unknown" {
+		t.Errorf("scanned = %v, want [sting unknown]", scanned)
+	}
+}
