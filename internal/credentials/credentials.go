@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-// Package credentials provides secure (preferred) + plaintext (fallback)
+// Package credentials provides secure (keyring) + plaintext (explicit opt-in)
 // storage for Sting authentication material.
+//
+// Each (provider, host) has at most one effective credential: the one written
+// by the most recent Save. hosts.yml always records which one that is (the
+// token itself for file storage, a token-less marker naming the token type for
+// keyring storage), and Load follows that record, so an older login left in the
+// other tier or under the other token type can never shadow a newer one.
 //
 // # Isolation Guarantee
 //
@@ -44,10 +50,21 @@ import (
 	"github.com/skaphos/sting/internal/keyring"
 )
 
-// errKeyringDisabled is the synthetic error used when no keyring backend is
-// configured (file-only mode). Save treats it like an ordinary keyring miss so
-// that it falls back to the plaintext file (or errors when secureOnly is set).
+// errKeyringDisabled is the synthetic error used when the keyring must not be
+// written (file-only mode). Save treats it like an ordinary keyring failure so
+// that it writes the plaintext file (or errors when secureOnly is set).
 var errKeyringDisabled = errors.New("keyring backend disabled")
+
+// ErrSecureStorageUnavailable marks a secureOnly Save that could not write the
+// system keyring (no secret service, locked keyring, timeout). Nothing was
+// stored: the caller must not fall back to plaintext without the user's consent.
+var ErrSecureStorageUnavailable = errors.New("secure credential storage unavailable")
+
+// ErrStaleCredential marks a Save that stored the new credential, which is now
+// the one Load returns for that host, but could not remove a credential an
+// earlier login left in the system keyring. The old secret is no longer used,
+// yet it still sits in the keyring, so callers should tell the user.
+var ErrStaleCredential = errors.New("a previously stored credential could not be removed from the system keyring")
 
 // ErrNotFound marks a Load that found no credential at all. Callers branch on it
 // with errors.Is to tell a genuine absence apart from a stored credential that
@@ -92,14 +109,17 @@ const (
 
 // Store is the main abstraction for credential lifecycle.
 type Store interface {
-	// Save persists a credential for the given provider + host.
-	// secureOnly=true forces an error instead of falling back to plaintext.
+	// Save persists a credential for the given provider + host, replacing any
+	// credential stored earlier for it (either token type, either tier).
+	// secureOnly=true forces an error wrapping ErrSecureStorageUnavailable
+	// instead of falling back to plaintext. An error wrapping ErrStaleCredential
+	// means the new credential was saved and is in effect, but an older one
+	// could not be removed from the keyring.
 	Save(ctx context.Context, provider Provider, host string, tok Token, secureOnly bool) (usedInsecure bool, err error)
 
-	// Load returns the best available token for (provider, host).
-	// It applies precedence rules (OAuth > PAT for the same provider+host)
-	// and returns the Source so callers (e.g. auth status) can produce
-	// appropriate messaging.
+	// Load returns the credential saved by the most recent Save for
+	// (provider, host), and the Source so callers (e.g. auth status) can
+	// produce appropriate messaging.
 	Load(ctx context.Context, provider Provider, host string) (tok Token, src Source, err error)
 
 	// Delete removes credentials for the given provider + host.
@@ -132,6 +152,11 @@ type store struct {
 	// kr is the backend used for secure storage. It is normally the real
 	// (timeout-wrapped) keyring, but can be replaced for tests.
 	kr KeyringBackend
+
+	// fileOnly makes Save write the plaintext file and never the keyring. kr is
+	// still used to remove a credential an earlier keyring login left behind,
+	// so switching to file storage cannot leave an older secret in place.
+	fileOnly bool
 
 	// insecurePath is the directory we use for plaintext fallback storage.
 	// We use hosts.yml with the same logical structure as gh.
@@ -212,16 +237,18 @@ func New() (Store, error) {
 	return s, nil
 }
 
-// NewInsecure creates a Store rooted at Sting's config directory that never uses the
-// system keyring: credentials are always written to the plaintext hosts.yml.
+// NewInsecure creates a Store rooted at Sting's config directory that never writes
+// to the system keyring: credentials are always written to the plaintext hosts.yml.
 // This backs the `--insecure-storage` flag so it deterministically forces file
-// storage instead of merely permitting fallback.
+// storage instead of merely permitting fallback. The keyring is only touched to
+// remove a credential that an earlier keyring login stored for the same host.
 func NewInsecure() (Store, error) {
 	dir, err := defaultStingDir()
 	if err != nil {
 		return nil, err
 	}
-	s := newStore(dir, nil)
+	s := newStore(dir, defaultKeyring{})
+	s.fileOnly = true
 	if s.loadErr != nil {
 		return nil, fmt.Errorf("cannot use credentials file %s: %w", s.insecureHostsPath(), s.loadErr)
 	}
@@ -311,134 +338,195 @@ func ambientSource(source string) Source {
 	return SourceEnv
 }
 
-// Save implements Store.
-func (s *store) Save(ctx context.Context, provider Provider, host string, tok Token, secureOnly bool) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	composite := compositeHost(provider, host)
-	tokType := normalizedTokenType(tok)
-
-	// 1. Try secure storage first (keyring). A nil backend means file-only mode,
-	//    which we treat as a keyring miss so the fallback / secureOnly logic applies.
-	err := errKeyringDisabled
-	if s.kr != nil {
-		err = s.kr.Set(s.keyringSvc(provider, host), tokenKeyringUser(tokType), tok.AccessToken)
+// otherTokenType returns the token type that is not t.
+func otherTokenType(t TokenType) TokenType {
+	if t == TokenTypePAT {
+		return TokenTypeOAuth
 	}
-	if err != nil {
-		if secureOnly {
-			return false, fmt.Errorf("secure storage required but failed: %w", err)
-		}
+	return TokenTypePAT
+}
 
-		// 2. Fallback to our own insecure hosts.yml (strictly under sting dir)
-		if s.hosts == nil {
-			s.hosts = make(map[string]map[string]string)
-		}
-		if s.hosts[composite] == nil {
-			s.hosts[composite] = make(map[string]string)
-		}
-		s.hosts[composite][tokenKey(tokType)] = tok.AccessToken
-		s.hosts[composite]["token_type"] = string(tokType)
-		// Always reconcile the stored username to the new credential's owner.
-		// Overwriting (or clearing) it prevents `auth status` from reporting a
-		// stale account after re-authenticating as a different user.
-		if tok.Username != "" {
-			s.hosts[composite]["user"] = tok.Username
-		} else {
-			delete(s.hosts[composite], "user")
-		}
+// isKeyringMarker reports whether a hosts.yml entry is the token-less marker
+// written by a keyring Save, i.e. the effective credential lives in the keyring.
+func isKeyringMarker(entry map[string]string) bool {
+	return entry != nil && entry["oauth_token"] == "" && entry["pat_token"] == "" && entry["token_type"] != ""
+}
 
-		if writeErr := s.saveInsecureHosts(); writeErr != nil {
-			return false, fmt.Errorf("failed to write insecure hosts file: %w", writeErr)
-		}
-		return true, nil
+// fileToken returns the token stored in a hosts.yml entry, if any. The entry's
+// token_type names the most recently saved type, so it wins when (from an older
+// release) both token keys are present.
+func fileToken(entry map[string]string) (Token, bool) {
+	if entry == nil {
+		return Token{}, false
 	}
+	first := TokenTypeOAuth
+	if TokenType(entry["token_type"]) == TokenTypePAT {
+		first = TokenTypePAT
+	}
+	for _, t := range []TokenType{first, otherTokenType(first)} {
+		if tokStr := entry[tokenKey(t)]; tokStr != "" {
+			return Token{Type: t, AccessToken: tokStr, Username: entry["user"]}, true
+		}
+	}
+	return Token{}, false
+}
 
-	// Secure succeeded.
-	// Ensure a marker entry exists in hosts.yml for this (provider, host) so that
-	// List() can report it (even though the actual secret lives only in the keyring).
-	// We deliberately do NOT store the token in the plaintext file.
+// keyringLookupOrder returns the keyring slots Load may read for a host. A
+// marker names the one type the last Save stored, and only that slot is read so
+// a leftover credential of the other type can never stand in for it. Without a
+// marker (no record at all) both slots are tried, OAuth first.
+func keyringLookupOrder(entry map[string]string) []TokenType {
+	if isKeyringMarker(entry) {
+		return []TokenType{TokenType(entry["token_type"])}
+	}
+	return []TokenType{TokenTypeOAuth, TokenTypePAT}
+}
+
+// setEntry updates the hosts.yml entry for composite to describe tok as the
+// host's only credential. With inFile the token itself is stored; otherwise
+// the entry becomes a token-less keyring marker.
+func (s *store) setEntry(composite string, tok Token, tokType TokenType, inFile bool) {
 	if s.hosts == nil {
 		s.hosts = make(map[string]map[string]string)
 	}
 	if s.hosts[composite] == nil {
 		s.hosts[composite] = make(map[string]string)
 	}
-	// Remove any token that might have been there from a previous insecure save.
-	delete(s.hosts[composite], "oauth_token")
-	delete(s.hosts[composite], "pat_token")
-	s.hosts[composite]["token_type"] = string(tokType)
-	// Always reconcile the stored username (see insecure path above) so a
-	// re-auth as a different account cannot leave a stale user marker behind.
-	if tok.Username != "" {
-		s.hosts[composite]["user"] = tok.Username
-	} else {
-		delete(s.hosts[composite], "user")
+	entry := s.hosts[composite]
+	delete(entry, "oauth_token")
+	delete(entry, "pat_token")
+	if inFile {
+		entry[tokenKey(tokType)] = tok.AccessToken
 	}
+	entry["token_type"] = string(tokType)
+	// Always reconcile the stored username to the new credential's owner.
+	// Overwriting (or clearing) it prevents `auth status` from reporting a
+	// stale account after re-authenticating as a different user.
+	if tok.Username != "" {
+		entry["user"] = tok.Username
+	} else {
+		delete(entry, "user")
+	}
+}
+
+// removeKeyringTokens deletes the given token types from the keyring for a
+// host. A miss counts as success; any other failure is reported wrapped in
+// ErrStaleCredential so the caller can tell the user an old secret remains.
+func (s *store) removeKeyringTokens(provider Provider, host string, types ...TokenType) error {
+	var errs []error
+	for _, t := range types {
+		if err := s.kr.Delete(s.keyringSvc(provider, host), tokenKeyringUser(t)); !isKeyringMiss(err) {
+			errs = append(errs, fmt.Errorf("keyring delete (%s): %w", t, err))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%w for %s/%s: %w", ErrStaleCredential, provider, host, errors.Join(errs...))
+	}
+	return nil
+}
+
+// Save implements Store.
+//
+// The hosts.yml record is written before any old credential is removed, so a
+// failed write never loses the previous login, and once the record is written
+// Load already returns the new credential even if the cleanup then fails.
+func (s *store) Save(ctx context.Context, provider Provider, host string, tok Token, secureOnly bool) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	composite := compositeHost(provider, host)
+	tokType := normalizedTokenType(tok)
+	// Whether a credential is being replaced, and whether it lives in the
+	// keyring; read before the entry is overwritten below. Cleanup is driven by
+	// this record (as in Delete) so a host that never had a credential, or a
+	// file-only user without a working keyring, never sees spurious failures.
+	_, hadRecord := s.hosts[composite]
+	hadKeyringCred := isKeyringMarker(s.hosts[composite])
+
+	// 1. Try secure storage first (keyring). File-only mode (no backend, or
+	//    NewInsecure) is treated as a keyring failure so the file / secureOnly
+	//    logic applies.
+	err := errKeyringDisabled
+	if s.kr != nil && !s.fileOnly {
+		err = s.kr.Set(s.keyringSvc(provider, host), tokenKeyringUser(tokType), tok.AccessToken)
+	}
+	if err != nil {
+		if secureOnly {
+			return false, fmt.Errorf("%w: %w", ErrSecureStorageUnavailable, err)
+		}
+
+		// 2. Plaintext hosts.yml (strictly under sting dir).
+		s.setEntry(composite, tok, tokType, true)
+		if writeErr := s.saveInsecureHosts(); writeErr != nil {
+			return false, fmt.Errorf("failed to write insecure hosts file: %w", writeErr)
+		}
+		// The file now holds the effective credential. Remove the one an earlier
+		// keyring login stored so no older secret lingers in the keyring.
+		if hadKeyringCred && s.kr != nil {
+			return true, s.removeKeyringTokens(provider, host, TokenTypeOAuth, TokenTypePAT)
+		}
+		return true, nil
+	}
+
+	// Secure succeeded. Record a token-less marker in hosts.yml so List() can
+	// report it and Load knows which keyring slot is current. We deliberately do
+	// NOT store the token in the plaintext file, and drop any token an earlier
+	// file login left there.
+	s.setEntry(composite, tok, tokType, false)
 	if writeErr := s.saveInsecureHosts(); writeErr != nil {
 		return false, fmt.Errorf("credential saved to keyring but failed to write hosts.yml marker: %w", writeErr)
 	}
 
+	// Remove the other token type's keyring slot so an older login of the other
+	// kind (e.g. OAuth before a --with-token PAT) does not linger.
+	if hadRecord {
+		return false, s.removeKeyringTokens(provider, host, otherTokenType(tokType))
+	}
 	return false, nil
 }
 
-// Load implements Store with OAuth > PAT precedence.
+// Load implements Store. It follows the hosts.yml record written by the most
+// recent Save: a token stored in the file wins outright; a keyring marker
+// selects the one keyring slot it names.
 func (s *store) Load(ctx context.Context, provider Provider, host string) (Token, Source, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	composite := compositeHost(provider, host)
+	entry, hasEntry := s.hosts[compositeHost(provider, host)]
 
-	// 1. Try keyring (secure) first. Skipped entirely in file-only mode (nil backend).
+	// 1. A token in Sting's own hosts.yml was written by the latest Save (a
+	//    keyring Save removes it), so it is the effective credential.
+	if tok, ok := fileToken(entry); ok {
+		return tok, SourceFile, nil
+	}
+
+	// 2. Keyring (secure). Skipped entirely without a backend.
 	//    A genuine miss (ErrNotFound) is fine and we fall through; any other error
 	//    means the keyring is present but unusable (locked, backend unavailable,
 	//    timeout). We remember that so we can refuse to silently substitute an
 	//    ambient identity for a Sting credential we know exists (see below).
 	var keyringErr error
 	if s.kr != nil {
-		if tokStr, err := s.kr.Get(s.keyringSvc(provider, host), tokenKeyringUser(TokenTypeOAuth)); err == nil && tokStr != "" {
-			return Token{
-				Type:        TokenTypeOAuth,
-				AccessToken: tokStr,
-			}, SourceKeyring, nil
-		} else if err != nil && !isKeyringMiss(err) {
-			keyringErr = err
-		}
-		if tokStr, err := s.kr.Get(s.keyringSvc(provider, host), tokenKeyringUser(TokenTypePAT)); err == nil && tokStr != "" {
-			return Token{
-				Type:        TokenTypePAT,
-				AccessToken: tokStr,
-			}, SourceKeyring, nil
-		} else if err != nil && !isKeyringMiss(err) {
-			keyringErr = err
+		for _, t := range keyringLookupOrder(entry) {
+			tokStr, err := s.kr.Get(s.keyringSvc(provider, host), tokenKeyringUser(t))
+			if err == nil && tokStr != "" {
+				return Token{
+					Type:        t,
+					AccessToken: tokStr,
+				}, SourceKeyring, nil
+			}
+			if !isKeyringMiss(err) {
+				keyringErr = err
+			}
 		}
 	}
 
-	// 2. Fall back to our own insecure hosts.yml
-	if s.hosts != nil {
-		if entry, ok := s.hosts[composite]; ok {
-			if tokStr := entry["oauth_token"]; tokStr != "" {
-				return Token{
-					Type:        TokenTypeOAuth,
-					AccessToken: tokStr,
-					Username:    entry["user"],
-				}, SourceFile, nil
-			}
-			if tokStr := entry["pat_token"]; tokStr != "" {
-				return Token{
-					Type:        TokenTypePAT,
-					AccessToken: tokStr,
-					Username:    entry["user"],
-				}, SourceFile, nil
-			}
-			// A marker entry with no in-file token means the real secret lives in
-			// the keyring. If the keyring read failed above, the credential exists
-			// but we cannot read it: fail loudly rather than falling through to an
-			// ambient token, which would silently switch the caller's identity.
-			if keyringErr != nil {
-				return Token{}, "", fmt.Errorf("a stored credential for %s/%s exists but the keyring is unavailable: %w", provider, host, keyringErr)
-			}
-		}
+	// A marker entry with no in-file token means the real secret lives in the
+	// keyring. If the keyring read failed above, the credential exists but we
+	// cannot read it: fail loudly rather than falling through to an ambient
+	// token, which would silently switch the caller's identity.
+	if hasEntry && keyringErr != nil {
+		return Token{}, "", fmt.Errorf("a stored credential for %s/%s exists but the keyring is unavailable: %w", provider, host, keyringErr)
 	}
 
 	// 3. Ambient GitHub tokens (GH_TOKEN / GITHUB_TOKEN or the gh CLI config

@@ -69,6 +69,27 @@ func TestGetNotFound(t *testing.T) {
 	}
 }
 
+// TestDeleteNotFoundMapsToSentinel guards logout: deleting a secret that was
+// never stored (e.g. the PAT slot after an OAuth-only login) must surface our
+// ErrNotFound sentinel, as Get does, so callers treat it as already removed.
+func TestDeleteNotFoundMapsToSentinel(t *testing.T) {
+	MockInit()
+
+	err := Delete("nonexistent-service", "nonexistent-user")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if !errors.Is(err, keyring.ErrNotFound) {
+		t.Errorf("expected the underlying keyring.ErrNotFound to stay matchable, got %v", err)
+	}
+
+	// A real backend failure must not be mistaken for a miss.
+	MockInitWithError(errors.New("keyring is locked"))
+	if err := Delete("svc", "user"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("expected a non-miss error for a failing backend, got %v", err)
+	}
+}
+
 func TestMockInitWithError(t *testing.T) {
 	wantErr := errors.New("simulated keyring failure")
 	MockInitWithError(wantErr)

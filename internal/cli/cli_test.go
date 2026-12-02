@@ -1349,7 +1349,7 @@ func TestRunAuthGitLab_WithToken(t *testing.T) {
 	}
 
 	output := out.String()
-	if !strings.Contains(output, "GitLab token stored (insecure fallback)") {
+	if !strings.Contains(output, "GitLab token stored in plaintext hosts.yml (insecure)") {
 		t.Errorf("expected insecure storage message, got:\n%s", output)
 	}
 	if !strings.Contains(output, "Host: gitlab.com") {

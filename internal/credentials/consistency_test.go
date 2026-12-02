@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: MIT
+
+package credentials
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	zkeyring "github.com/zalando/go-keyring"
+
+	"github.com/skaphos/sting/internal/keyring"
+)
+
+// mapKeyring is an in-memory KeyringBackend whose misses wrap keyring.ErrNotFound
+// like the real wrapper. setErr / deleteErr force failures on those operations.
+type mapKeyring struct {
+	secrets   map[string]string
+	setErr    error
+	deleteErr error
+}
+
+func newMapKeyring() *mapKeyring { return &mapKeyring{secrets: map[string]string{}} }
+
+func (m *mapKeyring) Set(service, user, secret string) error {
+	if m.setErr != nil {
+		return m.setErr
+	}
+	m.secrets[service+"/"+user] = secret
+	return nil
+}
+
+func (m *mapKeyring) Get(service, user string) (string, error) {
+	if v, ok := m.secrets[service+"/"+user]; ok {
+		return v, nil
+	}
+	return "", keyring.ErrNotFound
+}
+
+func (m *mapKeyring) Delete(service, user string) error {
+	if m.deleteErr != nil {
+		return m.deleteErr
+	}
+	if _, ok := m.secrets[service+"/"+user]; !ok {
+		return keyring.ErrNotFound
+	}
+	delete(m.secrets, service+"/"+user)
+	return nil
+}
+
+func (m *mapKeyring) has(service, user string) bool {
+	_, ok := m.secrets[service+"/"+user]
+	return ok
+}
+
+const ghSvc = "sting:github:github.com"
+
+func mustSave(t *testing.T, s Store, tok Token, secureOnly bool) bool {
+	t.Helper()
+	used, err := s.Save(context.Background(), ProviderGitHub, "github.com", tok, secureOnly)
+	if err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	return used
+}
+
+func mustLoad(t *testing.T, s Store) (Token, Source) {
+	t.Helper()
+	tok, src, err := s.Load(context.Background(), ProviderGitHub, "github.com")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return tok, src
+}
+
+func readHosts(t *testing.T, dir string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "hosts.yml"))
+	if err != nil {
+		t.Fatalf("read hosts.yml: %v", err)
+	}
+	return string(data)
+}
+
+// Keyring login as account A, then an --insecure-storage login as account B:
+// B must be the credential Load returns, and A must be gone from the keyring.
+func TestSaveFileOnlyReplacesKeyringCredential(t *testing.T) {
+	dir := t.TempDir()
+	kr := newMapKeyring()
+
+	mustSave(t, WithKeyringForTest(kr, dir), Token{Type: TokenTypeOAuth, AccessToken: "tok-a", Username: "account-a"}, true)
+
+	insecure := WithFileOnlyKeyringForTest(kr, dir)
+	if used := mustSave(t, insecure, Token{Type: TokenTypeOAuth, AccessToken: "tok-b", Username: "account-b"}, false); !used {
+		t.Error("expected file-only Save to report plaintext storage")
+	}
+	if kr.has(ghSvc, "oauth") || kr.has(ghSvc, "pat") {
+		t.Error("expected the keyring credential to be removed")
+	}
+
+	// A fresh store, as a later query would open.
+	tok, src := mustLoad(t, WithKeyringForTest(kr, dir))
+	if tok.AccessToken != "tok-b" || src != SourceFile || tok.Username != "account-b" {
+		t.Errorf("expected account-b from the file, got user=%q src=%s", tok.Username, src)
+	}
+}
+
+// A file-only Save never writes the keyring, and never touches it when no
+// keyring credential is recorded (headless users without a secret service).
+func TestSaveFileOnlyLeavesKeyringAloneWithoutKeyringRecord(t *testing.T) {
+	dir := t.TempDir()
+	kr := newMapKeyring()
+	kr.deleteErr = errors.New("no secret service")
+
+	s := WithFileOnlyKeyringForTest(kr, dir)
+	mustSave(t, s, Token{Type: TokenTypeOAuth, AccessToken: "tok-1"}, false)
+	mustSave(t, s, Token{Type: TokenTypePAT, AccessToken: "tok-2"}, false)
+	if len(kr.secrets) != 0 {
+		t.Error("file-only Save must not write to the keyring")
+	}
+	if _, err := s.Save(context.Background(), ProviderGitHub, "github.com", Token{AccessToken: "tok-3"}, true); !errors.Is(err, ErrSecureStorageUnavailable) {
+		t.Errorf("expected ErrSecureStorageUnavailable for secureOnly in file-only mode, got %v", err)
+	}
+}
+
+// Keyring OAuth login, then a keyring PAT login: the PAT must win and the
+// OAuth token must be removed.
+func TestSaveKeyringRemovesSiblingTokenType(t *testing.T) {
+	dir := t.TempDir()
+	kr := newMapKeyring()
+	s := WithKeyringForTest(kr, dir)
+
+	mustSave(t, s, Token{Type: TokenTypeOAuth, AccessToken: "oauth-old"}, true)
+	mustSave(t, s, Token{Type: TokenTypePAT, AccessToken: "pat-new"}, true)
+
+	if kr.has(ghSvc, "oauth") {
+		t.Error("expected the OAuth token to be removed from the keyring")
+	}
+	tok, src := mustLoad(t, WithKeyringForTest(kr, dir))
+	if tok.Type != TokenTypePAT || tok.AccessToken != "pat-new" || src != SourceKeyring {
+		t.Errorf("expected the PAT from the keyring, got type=%s src=%s", tok.Type, src)
+	}
+}
+
+// File OAuth login, then a file PAT login: the PAT must win and the OAuth
+// token must not stay in hosts.yml.
+func TestSaveFileRemovesSiblingTokenType(t *testing.T) {
+	dir := t.TempDir()
+	s := WithFilePath(dir)
+
+	mustSave(t, s, Token{Type: TokenTypeOAuth, AccessToken: "oauth-old"}, false)
+	mustSave(t, s, Token{Type: TokenTypePAT, AccessToken: "pat-new"}, false)
+
+	if strings.Contains(readHosts(t, dir), "oauth-old") {
+		t.Error("expected the OAuth token to be removed from hosts.yml")
+	}
+	tok, src := mustLoad(t, WithFilePath(dir))
+	if tok.Type != TokenTypePAT || tok.AccessToken != "pat-new" || src != SourceFile {
+		t.Errorf("expected the PAT from the file, got type=%s src=%s", tok.Type, src)
+	}
+}
+
+// File login, then keyring login: the keyring credential wins and the file no
+// longer holds a token.
+func TestSaveKeyringReplacesFileCredential(t *testing.T) {
+	dir := t.TempDir()
+	kr := newMapKeyring()
+
+	mustSave(t, WithFilePath(dir), Token{Type: TokenTypePAT, AccessToken: "file-old"}, false)
+	mustSave(t, WithKeyringForTest(kr, dir), Token{Type: TokenTypeOAuth, AccessToken: "keyring-new"}, true)
+
+	if strings.Contains(readHosts(t, dir), "file-old") {
+		t.Error("expected the file token to be removed")
+	}
+	tok, src := mustLoad(t, WithKeyringForTest(kr, dir))
+	if tok.AccessToken != "keyring-new" || src != SourceKeyring {
+		t.Errorf("expected the keyring token, got type=%s src=%s", tok.Type, src)
+	}
+}
+
+// A cleanup failure is reported as ErrStaleCredential, but the new credential
+// is still the one Load returns.
+func TestSaveReportsStaleCredentialCleanupFailure(t *testing.T) {
+	t.Run("file-only over keyring", func(t *testing.T) {
+		dir := t.TempDir()
+		kr := newMapKeyring()
+		mustSave(t, WithKeyringForTest(kr, dir), Token{Type: TokenTypeOAuth, AccessToken: "old"}, true)
+		kr.deleteErr = errors.New("keyring is locked")
+
+		used, err := WithFileOnlyKeyringForTest(kr, dir).Save(context.Background(), ProviderGitHub, "github.com", Token{Type: TokenTypeOAuth, AccessToken: "new"}, false)
+		if !errors.Is(err, ErrStaleCredential) || !used {
+			t.Fatalf("expected ErrStaleCredential with plaintext storage, got used=%v err=%v", used, err)
+		}
+		if tok, src := mustLoad(t, WithKeyringForTest(kr, dir)); tok.AccessToken != "new" || src != SourceFile {
+			t.Errorf("expected the new file credential to be in effect, got src=%s", src)
+		}
+	})
+
+	t.Run("keyring sibling", func(t *testing.T) {
+		dir := t.TempDir()
+		kr := newMapKeyring()
+		mustSave(t, WithKeyringForTest(kr, dir), Token{Type: TokenTypeOAuth, AccessToken: "old"}, true)
+		kr.deleteErr = errors.New("keyring is locked")
+
+		used, err := WithKeyringForTest(kr, dir).Save(context.Background(), ProviderGitHub, "github.com", Token{Type: TokenTypePAT, AccessToken: "new"}, true)
+		if !errors.Is(err, ErrStaleCredential) || used {
+			t.Fatalf("expected ErrStaleCredential with keyring storage, got used=%v err=%v", used, err)
+		}
+		if tok, src := mustLoad(t, WithKeyringForTest(kr, dir)); tok.Type != TokenTypePAT || tok.AccessToken != "new" || src != SourceKeyring {
+			t.Errorf("expected the new PAT to be in effect, got type=%s src=%s", tok.Type, src)
+		}
+	})
+}
+
+// secureOnly must fail without touching hosts.yml when the keyring is broken.
+func TestSaveSecureOnlyLeavesFileUntouched(t *testing.T) {
+	dir := t.TempDir()
+	kr := newMapKeyring()
+	kr.setErr = errors.New("no secret service")
+
+	_, err := WithKeyringForTest(kr, dir).Save(context.Background(), ProviderGitHub, "github.com", Token{AccessToken: "secret"}, true)
+	if !errors.Is(err, ErrSecureStorageUnavailable) {
+		t.Fatalf("expected ErrSecureStorageUnavailable, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "hosts.yml")); !os.IsNotExist(statErr) {
+		t.Errorf("expected no hosts.yml to be written, stat err=%v", statErr)
+	}
+}
+
+// Stores left inconsistent by older releases resolve to the most recent login
+// recorded in hosts.yml.
+func TestLoadFollowsHostsRecordForLegacyState(t *testing.T) {
+	t.Run("file token wins over leftover keyring token", func(t *testing.T) {
+		dir := t.TempDir()
+		kr := newMapKeyring()
+		kr.secrets[ghSvc+"/oauth"] = "keyring-old"
+		writeHosts(t, dir, "hosts:\n  \"github:github.com\":\n    oauth_token: file-new\n    token_type: oauth\n")
+
+		if tok, src := mustLoad(t, WithKeyringForTest(kr, dir)); tok.AccessToken != "file-new" || src != SourceFile {
+			t.Errorf("expected the file token, got src=%s", src)
+		}
+	})
+
+	t.Run("token_type picks between two file tokens", func(t *testing.T) {
+		dir := t.TempDir()
+		writeHosts(t, dir, "hosts:\n  \"github:github.com\":\n    oauth_token: oauth-old\n    pat_token: pat-new\n    token_type: pat\n")
+
+		if tok, _ := mustLoad(t, WithFilePath(dir)); tok.Type != TokenTypePAT || tok.AccessToken != "pat-new" {
+			t.Errorf("expected the PAT named by token_type, got type=%s", tok.Type)
+		}
+	})
+
+	t.Run("marker selects the keyring slot", func(t *testing.T) {
+		dir := t.TempDir()
+		kr := newMapKeyring()
+		kr.secrets[ghSvc+"/oauth"] = "oauth-old"
+		kr.secrets[ghSvc+"/pat"] = "pat-new"
+		writeHosts(t, dir, "hosts:\n  \"github:github.com\":\n    token_type: pat\n")
+
+		if tok, src := mustLoad(t, WithKeyringForTest(kr, dir)); tok.Type != TokenTypePAT || tok.AccessToken != "pat-new" || src != SourceKeyring {
+			t.Errorf("expected the PAT named by the marker, got type=%s src=%s", tok.Type, src)
+		}
+	})
+
+	t.Run("missing marked slot is not replaced by the other type", func(t *testing.T) {
+		dir := t.TempDir()
+		kr := newMapKeyring()
+		kr.secrets[ghSvc+"/oauth"] = "oauth-old"
+		writeHosts(t, dir, "hosts:\n  \"github:github.com\":\n    token_type: pat\n")
+
+		_, _, err := WithKeyringForTest(kr, dir).Load(context.Background(), ProviderGitHub, "github.com")
+		if !errors.Is(err, ErrNotFound) {
+			t.Errorf("expected ErrNotFound rather than the stale OAuth token, got %v", err)
+		}
+	})
+}
+
+func writeHosts(t *testing.T, dir, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "hosts.yml"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Logout after an OAuth-only login, through the real keyring wrapper backed by
+// go-keyring's mock: the empty PAT slot is a miss, so Delete must succeed.
+func TestDeleteAfterOAuthOnlyLoginWithRealWrapper(t *testing.T) {
+	zkeyring.MockInit()
+	t.Cleanup(zkeyring.MockInit)
+	dir := t.TempDir()
+	s := WithKeyringForTest(defaultKeyring{}, dir)
+
+	mustSave(t, s, Token{Type: TokenTypeOAuth, AccessToken: "oauth-only", Username: "octocat"}, true)
+	if err := s.Delete(context.Background(), ProviderGitHub, "github.com"); err != nil {
+		t.Fatalf("Delete after an OAuth-only login should succeed: %v", err)
+	}
+	if _, err := zkeyring.Get(ghSvc, "oauth"); !errors.Is(err, zkeyring.ErrNotFound) {
+		t.Errorf("expected the OAuth token to be removed, got err=%v", err)
+	}
+	if _, _, err := s.Load(context.Background(), ProviderGitHub, "github.com"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("expected no credential after logout, got %v", err)
+	}
+}
