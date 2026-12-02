@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/go-github/v93/github"
 	"github.com/skaphos/sting/internal/apibudget"
+	"github.com/skaphos/sting/internal/httpcap"
 	"github.com/skaphos/sting/model"
 )
 
@@ -140,6 +141,8 @@ func prErrorReason(err error) string {
 		return "query timed out"
 	case errors.Is(err, apibudget.ErrBudgetExceeded):
 		return "request budget reached"
+	case errors.Is(err, httpcap.ErrResponseTooLarge):
+		return fmt.Sprintf("provider response exceeded the %d-byte response size cap", maxResponseBytes)
 	}
 	var rl *github.RateLimitError
 	var ab *github.AbuseRateLimitError

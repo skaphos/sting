@@ -16,6 +16,7 @@ import (
 	"github.com/google/go-github/v93/github"
 	"github.com/skaphos/sting/internal/activity"
 	"github.com/skaphos/sting/internal/apibudget"
+	"github.com/skaphos/sting/internal/httpcap"
 	"github.com/skaphos/sting/internal/patch"
 	"github.com/skaphos/sting/model"
 	"golang.org/x/sync/errgroup"
@@ -30,6 +31,12 @@ const httpTimeout = 30 * time.Second
 // another page cannot spin forever with unbounded memory. It is far above any
 // realistic page count for a single query.
 const maxPages = 10000
+
+// maxResponseBytes caps every response body the client reads (see httpcap).
+// go-github decodes whole bodies before sting sees them, so per-commit caps
+// such as max_diff_bytes cannot bound memory on their own. It is a variable
+// only so tests can exercise the cap without serving tens of megabytes.
+var maxResponseBytes = httpcap.MaxResponseBytes
 
 // defaultConcurrency bounds how many per-commit detail requests (GetCommit) run
 // at once when enriching a result with stats/files/diffs. GitHub has no batch
@@ -156,12 +163,18 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	// (an http.Client with no timeout) so a stalled request cannot hang a scan
 	// and so the global default client is never mutated. WithHTTPClient copies
 	// the client, preserving the Timeout; WithAuthToken wraps only the transport.
-	httpClient := &http.Client{Timeout: httpTimeout}
+	//
+	// The body cap sits innermost so it applies to every response, metered or
+	// not. An oversized body fails the decode with an *httpcap.TooLargeError,
+	// which the scope helpers treat like any other provider failure: the
+	// evidence already gathered is returned alongside it.
+	capped := httpcap.NewTransport(http.DefaultTransport, maxResponseBytes)
+	httpClient := &http.Client{Timeout: httpTimeout, Transport: capped}
 	if c.budgetEnabled {
-		// Wrap the default transport, then let go-github's auth wrapper sit on
+		// Wrap the capped transport, then let go-github's auth wrapper sit on
 		// top: authenticated requests still pass through the counter, so the
 		// accounting covers every request rather than only anonymous ones.
-		c.budget = apibudget.NewTransport(http.DefaultTransport, c.budgetCeiling)
+		c.budget = apibudget.NewTransport(capped, c.budgetCeiling)
 		httpClient.Transport = c.budget
 	}
 

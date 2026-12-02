@@ -17,6 +17,7 @@ import (
 
 	"github.com/skaphos/sting/internal/activity"
 	"github.com/skaphos/sting/internal/apibudget"
+	"github.com/skaphos/sting/internal/httpcap"
 	"github.com/skaphos/sting/internal/patch"
 	"github.com/skaphos/sting/model"
 	"golang.org/x/sync/errgroup"
@@ -33,6 +34,12 @@ const httpTimeout = 30 * time.Second
 // another page cannot spin forever with unbounded memory. It is far above any
 // realistic page count for a single query.
 const maxPages = 10000
+
+// maxResponseBytes caps every response body the client reads (see httpcap).
+// Responses are decoded whole before max_diff_bytes trims patch text, so the
+// per-commit cap cannot bound memory on its own. It is a variable only so
+// tests can exercise the cap without serving tens of megabytes.
+var maxResponseBytes = httpcap.MaxResponseBytes
 
 // defaultConcurrency bounds how many per-commit diff requests run at once when a
 // query asks for files or diffs. GitLab returns stats inline with the commit
@@ -86,9 +93,12 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	if perPage > 100 {
 		perPage = 100
 	}
-	httpClient := &http.Client{Timeout: httpTimeout}
+	// The body cap sits innermost so it applies to every response, metered or
+	// not. An oversized body fails the decode with an *httpcap.TooLargeError.
+	capped := httpcap.NewTransport(http.DefaultTransport, maxResponseBytes)
+	httpClient := &http.Client{Timeout: httpTimeout, Transport: capped}
 	if c.budgetEnabled {
-		c.budget = apibudget.NewTransport(http.DefaultTransport, c.budgetCeiling)
+		c.budget = apibudget.NewTransport(capped, c.budgetCeiling)
 		httpClient.Transport = c.budget
 	}
 	c.http = httpClient
