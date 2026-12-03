@@ -438,6 +438,14 @@ func (c *Client) listRepos(ctx context.Context, q model.Query) ([]model.Commit, 
 // at least one request per repository in creation order, so a large org spent
 // its whole request budget on dormant repositories and reported no commits at
 // all. A repository with no push timestamp is scanned rather than assumed stale.
+//
+// The cutoff applies only to default-branch scans. With pull-request discovery
+// on, open PR branches are scanned too, and commits on a PR from a fork never
+// update the base repository's pushed_at, so a repository can carry in-window
+// PR evidence while looking dormant; every repository is scanned in that mode.
+// The remaining blind spot is a commit whose (author-controlled) date is later
+// than the push that delivered it, e.g. from a skewed clock: such a commit can
+// be missed in a repository whose last push predates the window.
 func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []model.SkippedRepo, error) {
 	if q.Org == "" {
 		return nil, nil, fmt.Errorf("scope %q requires an org", model.ScopeOrg)
@@ -465,7 +473,7 @@ func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []
 			if !ok {
 				continue
 			}
-			if pushed := r.GetPushedAt(); !pushed.IsZero() && pushed.Before(q.Since) {
+			if pushed := r.GetPushedAt(); !q.IncludePullRequests && !pushed.IsZero() && pushed.Before(q.Since) {
 				return out, skipped, nil
 			}
 			repoQuery := remainingQuery(q, len(out))

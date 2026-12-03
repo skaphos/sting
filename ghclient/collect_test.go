@@ -797,3 +797,47 @@ func TestCollectScopeOrgStopsAtReposPushedBeforeWindow(t *testing.T) {
 		t.Errorf("scanned = %v, want [sting unknown]", scanned)
 	}
 }
+
+// TestCollectScopeOrgScansDormantReposWhenIncludingPRs verifies that the
+// pushed-at cutoff is off when open PR branches are scanned: commits on a PR
+// from a fork never update the base repository's pushed_at, so a repository
+// that looks dormant can still hold in-window PR evidence.
+func TestCollectScopeOrgScansDormantReposWhenIncludingPRs(t *testing.T) {
+	const repos = `[
+		{"full_name":"skaphos/sting","pushed_at":"2026-05-21T12:00:00Z"},
+		{"full_name":"skaphos/dormant","pushed_at":"2024-01-01T00:00:00Z"}
+	]`
+	var pulls []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/orgs/skaphos/repos"):
+			_, _ = w.Write([]byte(repos))
+		case strings.HasSuffix(r.URL.Path, "/pulls"):
+			parts := strings.Split(r.URL.Path, "/")
+			pulls = append(pulls, parts[len(parts)-2])
+			_, _ = w.Write([]byte(`[]`))
+		case strings.Contains(r.URL.Path, "/commits"):
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL, 50)
+	if _, err := c.Collect(context.Background(), model.Query{
+		Author:              "octocat",
+		Scope:               model.ScopeOrg,
+		Org:                 "skaphos",
+		IncludePullRequests: true,
+		Since:               time.Date(2026, 5, 20, 0, 0, 0, 0, time.UTC),
+		Until:               time.Date(2026, 5, 22, 0, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if strings.Join(pulls, ",") != "sting,dormant" {
+		t.Errorf("PR branches scanned in = %v, want [sting dormant]", pulls)
+	}
+}
