@@ -135,16 +135,18 @@ func (i *prInboxCollector) selected(p model.PullRequest) bool {
 // hit admits a search candidate. The stream's qualifier proves its relationship;
 // the payload's author and assignees can add the others. A broad review-requested
 // hit (which also matches team requests) is held pending direct confirmation.
-func (i *prInboxCollector) hit(p model.PullRequest, role model.PRRelationship) {
+// It reports false when the candidate could not be evaluated, so the caller can
+// stop treating its stream as proof that the relationship is absent elsewhere.
+func (i *prInboxCollector) hit(p model.PullRequest, role model.PRRelationship) bool {
 	id := prIdentity(p)
 	if !i.selected(p) {
 		delete(i.entries, id)
 		delete(i.pending, id)
-		return
+		return true
 	}
 	if p.State == nil || (i.q.Draft != model.PRDraftAll && p.Draft == nil) {
 		i.s.gap("reasons-incomplete", "Current state or draft selection is unverified.", p.Repo, p.Number)
-		return
+		return false
 	}
 	payload, _ := inboxReasons(p, i.q.User)
 	proven := []model.PRRelationship{role}
@@ -155,7 +157,7 @@ func (i *prInboxCollector) hit(p model.PullRequest, role model.PRRelationship) {
 	old, exists := i.entries[id]
 	if !exists && i.full() {
 		i.s.discoveryGap("result-limit", "PR ceiling leaves matching personal work uncollected.", p.Repo)
-		return
+		return true
 	}
 	reasons := orderedReasons(old.Reasons, payload, proven)
 	if exists {
@@ -166,6 +168,7 @@ func (i *prInboxCollector) hit(p model.PullRequest, role model.PRRelationship) {
 	if pending {
 		i.pending[id] = true
 	}
+	return true
 }
 func (i *prInboxCollector) changed(p model.PullRequest) {
 	i.s.gap("provider-changed", "The PR record contradicts search evidence; no transactional snapshot is claimed.", p.Repo, p.Number)
@@ -207,6 +210,14 @@ func (i *prInboxCollector) confirm(ctx context.Context) error {
 			delete(i.entries, id)
 			continue
 		}
+		// A record that omits state or draft does not contradict the search hit,
+		// which already established both; only an explicit mismatch does.
+		if p.State == nil {
+			p.State = entry.PR.State
+		}
+		if p.Draft == nil {
+			p.Draft = entry.PR.Draft
+		}
 		if p.State == nil || !i.selected(p) {
 			i.changed(p)
 			delete(i.entries, id)
@@ -225,6 +236,13 @@ func (i *prInboxCollector) confirm(ctx context.Context) error {
 		reasons := orderedReasons(record, kept)
 		if slices.ContainsFunc(entry.Reasons, func(r model.PRRelationship) bool { return !slices.Contains(reasons, r) }) {
 			i.changed(p)
+		}
+		if p.RequestedReviewers == nil {
+			// The record cannot confirm or disprove the review request: keep the
+			// candidate pending so finish reports it as unconfirmed.
+			i.pending[id] = true
+			i.entries[id] = model.PRInboxEntry{PR: p, Reasons: reasons}
+			continue
 		}
 		if len(reasons) == 0 {
 			// A team-only or withdrawn request is not a personal relationship.
@@ -314,8 +332,8 @@ func (i *prInboxCollector) search(ctx context.Context) error {
 			st.page = next
 			st.done = next == 0
 			for _, p := range page {
-				if prTargetMatch(p.Repo, i.q.Repos, i.q.Org) {
-					i.hit(p, st.role)
+				if prTargetMatch(p.Repo, i.q.Repos, i.q.Org) && !i.hit(p, st.role) {
+					st.lossy = true
 				}
 			}
 			if i.full() {

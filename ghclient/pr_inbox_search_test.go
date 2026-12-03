@@ -178,3 +178,55 @@ func TestPRInboxResultLimit(t *testing.T) {
 		t.Fatalf("result limit: %+v", got)
 	}
 }
+
+// TestPRInboxConfirmationOmissionsAreNotContradictions covers a PR record that
+// omits state or requested_reviewers: neither is evidence against the search
+// hit, so the candidate survives without a provider-changed disclosure.
+func TestPRInboxConfirmationOmissionsAreNotContradictions(t *testing.T) {
+	changed := func(got model.PRInboxResult) bool {
+		return slices.ContainsFunc(got.Disclosures, func(d model.PRDisclosure) bool { return d.Kind == "provider-changed" })
+	}
+	t.Run("state", func(t *testing.T) {
+		f := inboxFixture(t, map[string][]any{"review": {inboxHit(1, "other")}}, func(w http.ResponseWriter, n int) {
+			p := prPayload(n)
+			p["user"] = map[string]any{"login": "other"}
+			p["requested_reviewers"] = []any{map[string]any{"login": "octocat"}}
+			delete(p, "state")
+			prJSON(t, w, p)
+		})
+		got := inboxCollect(t, f, config.PRInboxRequest{User: "octocat"})
+		if got.Count != 1 || changed(got) || !slices.Equal(got.PRs[0].Reasons, []model.PRRelationship{model.PRReviewRequested}) {
+			t.Fatalf("record without state discarded a confirmed request: %+v", got)
+		}
+	})
+	t.Run("requested_reviewers", func(t *testing.T) {
+		f := inboxFixture(t, map[string][]any{"review": {inboxHit(1, "other")}}, func(w http.ResponseWriter, n int) {
+			p := prPayload(n)
+			p["user"] = map[string]any{"login": "other"}
+			delete(p, "requested_reviewers")
+			prJSON(t, w, p)
+		})
+		got := inboxCollect(t, f, config.PRInboxRequest{User: "octocat"})
+		if got.Count != 1 || changed(got) || got.PRs[0].ReasonsComplete || !slices.Equal(got.PRs[0].Reasons, []model.PRRelationship{model.PRReviewRequested}) {
+			t.Fatalf("record without requested_reviewers dropped the request: %+v", got)
+		}
+		if !slices.ContainsFunc(got.Disclosures, func(d model.PRDisclosure) bool {
+			return d.Kind == "reasons-incomplete" && strings.Contains(d.Reason, "not confirmed")
+		}) {
+			t.Fatalf("unconfirmed request not disclosed: %+v", got.Disclosures)
+		}
+	})
+}
+
+// TestPRInboxUnevaluableHitMakesStreamLossy feeds the review stream a hit it
+// cannot evaluate (no state) for a PR the author stream already admitted. The
+// review stream must not then prove the review relationship absent.
+func TestPRInboxUnevaluableHitMakesStreamLossy(t *testing.T) {
+	broken := inboxHit(1, "octocat")
+	delete(broken, "state")
+	f := inboxFixture(t, map[string][]any{"author": {inboxHit(1, "octocat")}, "review": {broken}}, nil)
+	got := inboxCollect(t, f, config.PRInboxRequest{})
+	if got.Count != 1 || got.PRs[0].ReasonsComplete {
+		t.Fatalf("skipped review hit let reasons be marked complete: %+v", got)
+	}
+}
