@@ -16,6 +16,7 @@ import (
 	"github.com/google/go-github/v93/github"
 	"github.com/skaphos/sting/internal/activity"
 	"github.com/skaphos/sting/internal/apibudget"
+	"github.com/skaphos/sting/internal/baseurl"
 	"github.com/skaphos/sting/internal/ghrate"
 	"github.com/skaphos/sting/internal/patch"
 	"github.com/skaphos/sting/model"
@@ -165,6 +166,16 @@ type Client struct {
 // WithRequestBudget installs a transport that everything else must be layered
 // on top of.
 func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
+	// Checked here as well as in config.Validate because this package is public
+	// and not every caller validates a Config first: the token must never be
+	// attached to a cleartext request to a remote host. Trim first so the value
+	// checked is the value go-github parses: an untrimmed leading space would
+	// pass the check and then fail go-github's parse with an error that quotes
+	// the raw URL, userinfo password included.
+	baseURL = strings.TrimSpace(baseURL)
+	if err := baseurl.Check("base_url", baseURL); err != nil {
+		return nil, fmt.Errorf("configure GitHub client: %w", err)
+	}
 	c := &Client{concurrency: defaultConcurrency, token: token, baseURL: baseURL}
 	for _, opt := range opts {
 		if opt != nil {
@@ -192,7 +203,12 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	if rates == nil {
 		rates = ghrate.Default()
 	}
-	httpClient := &http.Client{Transport: rates.Governor(rateKey(baseURL, token)).Transport(base, httpTimeout)}
+	//
+	// locationGuard sits outermost, directly under net/http's redirect
+	// handling, so an unparseable Location is dropped from every response the
+	// client sees, governor retries included.
+	governed := rates.Governor(rateKey(baseURL, token)).Transport(base, httpTimeout)
+	httpClient := &http.Client{Transport: locationGuard{next: governed}}
 
 	// go-github's own per-client rate check is disabled: it fails a request
 	// outright from one client's private view, before the shared governor can
@@ -217,6 +233,31 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	c.gh = gh
 	c.perPage = perPage
 	return c, nil
+}
+
+// locationGuard drops a redirect's Location header when it cannot be parsed.
+// net/http quotes an unparseable Location verbatim in its error, before
+// CheckRedirect can intervene, so a malformed Location carrying userinfo would
+// otherwise surface its password in sting's error. Without the header,
+// net/http returns the 3xx response as-is and go-github reports it as a
+// redirect with no location. A nil next means http.DefaultTransport.
+type locationGuard struct{ next http.RoundTripper }
+
+func (g locationGuard) RoundTrip(req *http.Request) (*http.Response, error) {
+	next := g.next
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	resp, err := next.RoundTrip(req)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	if loc := resp.Header.Get("Location"); loc != "" {
+		if _, perr := req.URL.Parse(loc); perr != nil {
+			resp.Header.Del("Location")
+		}
+	}
+	return resp, nil
 }
 
 // Cost reports what this client has consumed and the latest quota observation.

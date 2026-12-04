@@ -684,8 +684,16 @@ Malformed configuration or invalid shared settings still prevent MCP startup.
 
 Resolved in increasing precedence: built-in defaults → config file → environment
 (`STING_*`) → flags. The config file is discovered as `config.yaml` under
-`$XDG_CONFIG_HOME/sting`, `~/.config/sting`, `~/.sting`, or the current
-directory, or pointed at explicitly with `--config path.yaml`.
+`$XDG_CONFIG_HOME/sting`, `~/.config/sting`, or `~/.sting`, or pointed at
+explicitly with `--config path.yaml`. The current directory is never searched:
+`sting mcp` runs with a project checkout as its working directory, and a
+`config.yaml` committed to that project must not be able to redirect sting's
+token. A config file that exists but cannot be read or parsed is a hard error
+for the query, activity and PR workflows and stops `sting mcp` from starting.
+`sting auth` and `sting init` still run without it.
+
+`base_url` and `gitlab_base_url` must use `https`; plain `http` is accepted
+only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`), for local testing.
 
 | key                | env                     | flag                 | default    | meaning                                  |
 |--------------------|-------------------------|----------------------|------------|------------------------------------------|

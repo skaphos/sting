@@ -173,7 +173,7 @@ func TestEstimateActivityEnrichmentClippedToCommitCount(t *testing.T) {
 }
 
 func TestEstimateActivityInvalidRepo(t *testing.T) {
-	c := newTestClient(t, "http://example.invalid", 100)
+	c := newTestClient(t, "https://example.invalid", 100)
 	if _, err := c.EstimateActivity(context.Background(), activityQuery("bad")); err == nil {
 		t.Error("expected an error for a malformed repo")
 	}

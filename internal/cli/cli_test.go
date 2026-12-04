@@ -113,14 +113,12 @@ func TestConfigMissing(t *testing.T) {
 func TestConfigSearchDirs(t *testing.T) {
 	home := isolateHome(t)
 	dirs := configSearchDirs()
-	// Without XDG_CONFIG_HOME, expect the two HOME-based dirs plus ".".
+	// Without XDG_CONFIG_HOME, expect only the two HOME-based dirs: the
+	// working directory is never searched.
 	wantHome1 := filepath.Join(home, ".config", "sting")
 	wantHome2 := filepath.Join(home, ".sting")
-	if !contains(dirs, wantHome1) || !contains(dirs, wantHome2) {
-		t.Errorf("configSearchDirs() = %v, missing HOME dirs", dirs)
-	}
-	if dirs[len(dirs)-1] != "." {
-		t.Errorf("configSearchDirs() last = %q, want .", dirs[len(dirs)-1])
+	if len(dirs) != 2 || dirs[0] != wantHome1 || dirs[1] != wantHome2 {
+		t.Errorf("configSearchDirs() = %v, want [%s %s]", dirs, wantHome1, wantHome2)
 	}
 
 	xdg := t.TempDir()
@@ -130,15 +128,6 @@ func TestConfigSearchDirs(t *testing.T) {
 	if dirs[0] != wantXDG {
 		t.Errorf("configSearchDirs() first = %q, want %q", dirs[0], wantXDG)
 	}
-}
-
-func contains(s []string, want string) bool {
-	for _, v := range s {
-		if v == want {
-			return true
-		}
-	}
-	return false
 }
 
 func TestDesiredInstallEntry(t *testing.T) {

@@ -526,7 +526,7 @@ func TestCollectActivityRateLimitIsBounded(t *testing.T) {
 }
 
 func TestCollectActivityInvalidRepo(t *testing.T) {
-	c := newTestClient(t, "http://example.invalid", 100)
+	c := newTestClient(t, "https://example.invalid", 100)
 	q := activityQuery("not-a-repo")
 	if _, err := c.CollectActivity(context.Background(), q); err == nil {
 		t.Fatal("expected an error for a malformed repo")

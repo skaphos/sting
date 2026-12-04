@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/skaphos/sting/internal/activity"
 	"github.com/skaphos/sting/internal/apibudget"
+	"github.com/skaphos/sting/internal/baseurl"
 	"github.com/skaphos/sting/internal/patch"
 	"github.com/skaphos/sting/model"
 	"golang.org/x/sync/errgroup"
@@ -69,6 +71,11 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = defaultBaseURL
 	}
+	// The token rides on every request, so refuse cleartext http to anything
+	// but a loopback host (see internal/baseurl).
+	if err := baseurl.Check("gitlab_base_url", baseURL); err != nil {
+		return nil, fmt.Errorf("configure gitlab URL: %w", err)
+	}
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil {
 		return nil, fmt.Errorf("configure gitlab URL: %w", err)
@@ -86,7 +93,7 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	if perPage > 100 {
 		perPage = 100
 	}
-	httpClient := &http.Client{Timeout: httpTimeout}
+	httpClient := &http.Client{Timeout: httpTimeout, CheckRedirect: checkRedirect}
 	if c.budgetEnabled {
 		c.budget = apibudget.NewTransport(http.DefaultTransport, c.budgetCeiling)
 		httpClient.Transport = c.budget
@@ -96,6 +103,70 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	c.token = token
 	c.perPage = perPage
 	return c, nil
+}
+
+// checkRedirect applies the base-URL rule to every redirect hop. net/http
+// forwards the Authorization header to a redirect on the same hostname whatever
+// its scheme, so without this an https base URL redirecting to http on the same
+// host would send the token in cleartext. A hop must pass baseurl.Check and may
+// not leave https once the request started on it. The standard ten-redirect cap
+// is kept. Errors never echo the redirect URL, which may carry userinfo.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return fmt.Errorf("refusing redirect from https to %s", req.URL.Scheme)
+	}
+	if err := baseurl.Check("redirect target", req.URL.String()); err != nil {
+		return fmt.Errorf("refusing redirect: %w", err)
+	}
+	// net/http also keeps the Authorization header on a redirect to another
+	// port of the same hostname or to a subdomain of it, so only same-host,
+	// same-port redirects (a path change, a trailing slash) are followed.
+	if len(via) > 0 && hostPort(req.URL) != hostPort(via[0].URL) {
+		return errors.New("refusing redirect to a different host or port")
+	}
+	return nil
+}
+
+// hostPort returns u's lowercased hostname and its port, defaulting the port
+// from the scheme so "https://h" and "https://h:443" compare equal.
+func hostPort(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(strings.ToLower(u.Hostname()), port)
+}
+
+// stripURLErrorUserinfo removes userinfo from the URL a *url.Error carries.
+// net/http masks only the password of a request URL, and when CheckRedirect
+// refuses a hop it reports the raw Location header instead, so a refused
+// redirect would otherwise echo whatever credentials the server put there.
+// When the Location header cannot be parsed at all, net/http quotes it in the
+// nested error text (not as a wrapped error), so that error is replaced with a
+// fixed message.
+func stripURLErrorUserinfo(err error) error {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
+	}
+	if ue.Err != nil && strings.HasPrefix(ue.Err.Error(), "failed to parse Location header") {
+		ue.Err = errors.New("failed to parse Location header of a redirect")
+	}
+	if u, perr := url.Parse(ue.URL); perr == nil {
+		u.User = nil
+		ue.URL = u.String()
+	} else {
+		ue.URL = "(unparseable URL)"
+	}
+	return err
 }
 
 // Cost reports requests consumed when the client was constructed with
@@ -350,7 +421,7 @@ func (c *Client) get(ctx context.Context, op, endpoint string, values url.Values
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", op, err)
+		return "", fmt.Errorf("%s: %w", op, stripURLErrorUserinfo(err))
 	}
 	defer func() {
 		_ = resp.Body.Close()

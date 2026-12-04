@@ -197,7 +197,7 @@ func TestCredentialHostVariants(t *testing.T) {
 		{"ghe.example.com", "github.com", "ghe.example.com"},
 		{"ghe.example.com/api/v3", "github.com", "ghe.example.com"},
 		{"https://gitlab.example.com/api/v4", "gitlab.com", "gitlab.example.com"},
-		{"://nonsense", "github.com", "github.com"},
+		{"://nonsense", "github.com", ""}, // underivable host: no public-host fallback
 	}
 	for _, tt := range tests {
 		if got := credentialHost(tt.baseURL, tt.fallback); got != tt.want {
