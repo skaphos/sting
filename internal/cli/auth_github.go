@@ -40,11 +40,27 @@ GitHub Enterprise Server (GHES):
 By default uses the device authorization flow (no browser required on the machine running sting).
 Use --web to force the browser-based flow instead.
 
+Token permissions:
+  sting only reads data, but GitHub's classic OAuth apps have no read-only scope
+  for private repositories, so this login requests the broad "repo" scope. That
+  scope also grants write access that sting never uses. If you want least
+  privilege, skip OAuth and use a fine-grained personal access token with
+  read-only repository permissions (Metadata, Contents, Pull requests) instead,
+  supplied through the dedicated-token path (STING_TOKEN, --token, or the
+  "token" config key).
+
 Examples:
   sting auth github
   sting auth github --hostname ghe.example.com --web`,
 	RunE: runAuthGitHub,
 }
+
+// githubOAuthScopes is the OAuth scope list requested by `sting auth github`.
+// "repo" is the narrowest classic scope that reaches private repositories; it
+// also grants write access that sting never uses. No other scope is needed:
+// sting calls no gist, organization-membership, or team endpoints, and the org
+// repository listing is covered by "repo".
+var githubOAuthScopes = []string{"repo"}
 
 var (
 	authGitHubHostname     string
@@ -207,7 +223,7 @@ See the documentation for the exact settings (enable Device Flow, callback http:
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
 		CallbackURI:  "http://127.0.0.1/callback",
-		Scopes:       []string{"repo", "read:org", "gist"}, // reasonable minimum for sting
+		Scopes:       githubOAuthScopes,
 		// Bound every OAuth API request so a slow DNS/TLS handshake or an
 		// unresponsive endpoint cannot hang the CLI indefinitely. Without this
 		// the flow falls back to http.DefaultClient, which has no timeout.

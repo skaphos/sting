@@ -18,8 +18,8 @@ PR work. Return structured evidence to an LLM agent or a terminal.
   with your agent runtimes (Claude Code, Codex, OpenCode, Grok).
 
 Configuration is resolved with [viper] (`defaults < config file < env < flags`),
-so dedicated read-only PATs can live in sting's own config instead of relying on
-ambient provider tokens.
+so dedicated PATs (ideally fine-grained, read-only) can live in sting's own
+config instead of relying on ambient provider tokens.
 
 ## Install
 
@@ -148,6 +148,15 @@ may still store the token afterwards. Once the keyring responds, run
 sting auth github --insecure-storage
 printf '%s\n' "$GITLAB_PAT" | sting auth gitlab --with-token --insecure-storage
 ```
+
+> **GitHub token permissions.** sting only reads data, but the GitHub OAuth login
+> requests the classic `repo` scope, which is the narrowest classic scope that
+> reaches private repositories and which also grants **write** access that sting
+> never uses. If you want least privilege, use a **fine-grained personal access
+> token** with read-only repository permissions instead (Metadata, Contents, and
+> Pull requests, all set to Read) through the dedicated-token path (`STING_TOKEN`,
+> `--token`, or `token` in the config file). See
+> [Scopes Sting Needs](docs/oauth-app-registration.md#scopes-sting-needs).
 
 After authenticating you can check status or log out:
 
@@ -609,7 +618,9 @@ request costs, and separate discovery/evidence completeness. Defaults are 100 PR
 budgeted requests per candidate whose record could still hold an in-window action; a PR last
 updated before the window is skipped without a request, because opening, merging, closing, and
 reopening each advance that timestamp. Runs that skip records this way say so, and how many,
-in a `history-bounded` disclosure. Optional PR details, diffs, and checks are not fetched.
+in a `history-bounded` disclosure. A PR closed or merged before the window start is also
+skipped without a request under every time basis except `updated`, and under `--time-basis
+merged` a PR known to be open or closed without merging needs no history. Optional PR details, diffs, and checks are not fetched.
 Every disclosure carries a `next_action` when a safe one exists, and unavailable optional
 metadata is summarized once per field set, with per-record detail in each `missing_fields`.
 Unrestricted search is public-only and subject to GitHub search coverage limits. Use

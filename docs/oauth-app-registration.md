@@ -159,18 +159,39 @@ This model is intentional and matches how most teams use `glab` with self-hosted
 
 ## Scopes Sting Needs
 
-Sting only **reads** data. The following scopes are typically sufficient:
+Sting only **reads** data, but the scopes GitHub offers to classic OAuth apps are
+not all read-only.
 
-**GitHub**:
-- `repo` (or more fine-grained equivalents)
-- `read:org`
-- `gist` (optional, for some future features)
+**GitHub OAuth login** (`sting auth github`) requests a single scope:
+- `repo`
+
+`repo` is the narrowest classic OAuth scope that reaches private repositories,
+and GitHub offers no read-only variant. It grants **read and write** access to
+private repositories (code, pull requests, issues, and more). Sting never calls
+a write endpoint, but the stored token is technically capable of writes. Sting
+does not request `gist` or `read:org`: it calls no gist, organization-membership,
+or team APIs.
+
+**Least privilege on GitHub:** if that trade-off is not acceptable, do not use
+the OAuth login. Create a **fine-grained personal access token** limited to the
+repositories you want queried, with these read-only repository permissions, and
+supply it through the dedicated-token path (`STING_TOKEN`, `--token`, or the
+`token` config key):
+
+| Permission | Access | Needed for |
+| --- | --- | --- |
+| Metadata | Read | repository lookup and org repository listing (always granted) |
+| Contents | Read | commits, commit details and diffs, branch comparison, commit search |
+| Pull requests | Read | PR activity, the PR inbox, and open-PR commit augmentation |
+
+Public-repository queries need no permissions at all. For organizations that
+enforce SAML SSO, the token must also be authorized for the organization.
 
 **GitLab**:
 - `read_api` (recommended — read-only access to the API, sufficient for commit history)
 - `api` (broader, also works)
 
-Sting requests the minimal scope needed (`read_api` for GitLab, `repo` + `read:org` for GitHub). You can start with the smallest scope and expand later. Sting will surface clear errors if required scopes are missing.
+Sting requests `read_api` for GitLab, which is read-only. Sting will surface clear errors if required access is missing.
 
 ## Security Considerations
 
