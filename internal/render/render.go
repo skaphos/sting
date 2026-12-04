@@ -57,6 +57,23 @@ func toJSON(r model.Result) (string, error) {
 	return string(b), nil
 }
 
+// stoppedEarly reports whether an empty result is empty because gathering was
+// cut short, as opposed to a completed query that found nothing. A disclosure
+// that only states a bound on a completed query — dormant repositories an org
+// scan did not look inside — is not a stop, so it must not turn "no commits
+// found" into "no commits collected before the query stopped".
+func stoppedEarly(r model.Result) bool {
+	if r.Truncated {
+		return true
+	}
+	for _, d := range r.Disclosures {
+		if d.Kind != model.DisclosureDormantReposSkipped {
+			return true
+		}
+	}
+	return false
+}
+
 func toMarkdown(r model.Result) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Commits by %s\n\n", codeSpan(r.Author))
@@ -79,7 +96,7 @@ func toMarkdown(r model.Result) string {
 	b.WriteString("\n")
 
 	if r.Count == 0 {
-		if len(r.Disclosures) > 0 {
+		if stoppedEarly(r) {
 			b.WriteString("_No commits were collected before the query stopped._\n\n")
 		} else {
 			b.WriteString("_No commits found in this window._\n\n")
