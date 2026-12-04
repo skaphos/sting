@@ -112,7 +112,7 @@ func (h *handler) getRepoActivity(ctx context.Context, call *mcp.CallToolRequest
 	// The collector records the deadline's context error as collection-failed;
 	// a deadline stop is a bounded result instead, so that entry is replaced by
 	// the disclosure that names the deadline.
-	if cerr != nil && result.SchemaVersion != "" && deadlineHit(cctx) {
+	if result.SchemaVersion != "" && deadlineHit(cctx, cerr) {
 		result.Disclosures = slices.DeleteFunc(result.Disclosures, func(d model.Disclosure) bool {
 			return d.Kind == model.DisclosureCollectionFailed
 		})

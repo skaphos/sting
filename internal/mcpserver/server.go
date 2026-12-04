@@ -264,7 +264,7 @@ func (h *handler) getCommits(ctx context.Context, call *mcp.CallToolRequest, in 
 	// A deadline stop is a bounded result, not a failure: like a budget stop,
 	// the evidence gathered so far is returned with a disclosure saying why it
 	// stopped. A client cancellation leaves deadlineHit false and falls through.
-	if colErr != nil && result.SchemaVersion != "" && deadlineHit(cctx) {
+	if result.SchemaVersion != "" && deadlineHit(cctx, colErr) {
 		result.Truncated = true
 		result.Disclosures = append(result.Disclosures, h.deadlineDisclosure())
 		colErr = nil

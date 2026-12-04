@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/skaphos/sting/ghclient"
 	"github.com/skaphos/sting/internal/activity"
 	"github.com/skaphos/sting/model"
 )
@@ -51,21 +53,31 @@ func (h *handler) begin(ctx context.Context, req *mcp.CallToolRequest) (context.
 	}
 }
 
-// deadlineHit reports whether the server's soft deadline, rather than the
-// client or a provider failure, ended ctx.
-func deadlineHit(ctx context.Context) bool {
+// deadlineHit reports whether err is the server's soft deadline ending ctx,
+// rather than a client cancellation or a provider failure. Both must hold: a
+// provider failure that the collector returns only after the deadline has also
+// fired is still that failure, and must not be cleared or relabelled.
+func deadlineHit(ctx context.Context, err error) bool {
 	var de *deadlineError
-	return errors.As(context.Cause(ctx), &de)
+	return errors.Is(err, context.DeadlineExceeded) && errors.As(context.Cause(ctx), &de)
 }
 
 // deadlineCause wraps err for the paths that have no result to attach a
 // disclosure to, so the failure still names the deadline rather than reading
 // as a bare "context deadline exceeded".
 func deadlineCause(ctx context.Context, err error) error {
-	if err == nil || !deadlineHit(ctx) {
+	if !deadlineHit(ctx, err) {
 		return err
 	}
 	return fmt.Errorf("%w: %w", context.Cause(ctx), err)
+}
+
+// withoutTimeoutFailures drops the provider-error disclosures the PR
+// collectors recorded only because the deadline cancelled their requests, so
+// a deadline-bounded result does not also advise credential checks. Genuine
+// provider failures and every other coverage note are kept.
+func withoutTimeoutFailures(ds []model.PRDisclosure) []model.PRDisclosure {
+	return slices.DeleteFunc(ds, ghclient.IsTimeoutProviderError)
 }
 
 // startProgress sends a heartbeat progress notification every progressInterval

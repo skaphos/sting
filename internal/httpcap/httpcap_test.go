@@ -2,6 +2,7 @@
 package httpcap
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -73,6 +74,48 @@ func TestOversizedBodyIsRejectedWithCapNamed(t *testing.T) {
 		if msg := tl.Error(); !strings.Contains(msg, "/repos/acme/widgets/commits") || strings.Contains(msg, "secret") {
 			t.Errorf("declared=%v: error should name the path without the query string: %q", declared, msg)
 		}
+	}
+}
+
+// TestPaddedJSONPastCapFailsBeforeDecode: a streaming decoder stops at the end
+// of the first JSON value, so the cap must fail the round trip itself rather
+// than rely on the decoder reading on into the overflow.
+func TestPaddedJSONPastCapFailsBeforeDecode(t *testing.T) {
+	for _, declared := range []bool{true, false} {
+		srv := serve(t, `{"ok":true}`+strings.Repeat(" ", 4096), declared)
+		client := &http.Client{Transport: NewTransport(nil, 1024)}
+		resp, err := client.Get(srv.URL)
+		if err == nil {
+			var v map[string]bool
+			decErr := json.NewDecoder(resp.Body).Decode(&v)
+			_ = resp.Body.Close()
+			t.Fatalf("declared=%v: padded oversized body reached the decoder (decode err %v)", declared, decErr)
+		}
+		if !errors.Is(err, ErrResponseTooLarge) {
+			t.Errorf("declared=%v: err = %v, want the cap error", declared, err)
+		}
+	}
+}
+
+// TestLargeBodyWithinCapIsReadWhole grows the read buffer several times.
+func TestLargeBodyWithinCapIsReadWhole(t *testing.T) {
+	body := strings.Repeat("y", 5000)
+	for _, declared := range []bool{true, false} {
+		got, err := get(t, serve(t, body, declared).URL, 5000)
+		if err != nil || string(got) != body {
+			t.Fatalf("declared=%v: len=%d err=%v", declared, len(got), err)
+		}
+	}
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func TestReadCappedPassesReadErrors(t *testing.T) {
+	want := errors.New("connection reset")
+	if _, err := readCapped(errReader{want}, -1, 10); !errors.Is(err, want) {
+		t.Fatalf("err = %v, want %v", err, want)
 	}
 }
 

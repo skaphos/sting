@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -77,6 +78,34 @@ func TestOversizedDiffIsRejectedBeforeDecode(t *testing.T) {
 	}
 	if res.Count != 1 || res.Commits[0].SHA != "abc123" || !res.Truncated {
 		t.Fatalf("partial result = %+v, want the listed commit retained and Truncated", res)
+	}
+}
+
+// TestPaddedOversizedResponseIsRejected: a complete, valid commit array
+// followed by whitespace that takes the body over the cap must still be
+// refused. json.Decoder stops at the end of the first value, so it would
+// otherwise accept the array and never see the overflow. Both a declared
+// length and a chunked (undeclared) body are covered.
+func TestPaddedOversizedResponseIsRejected(t *testing.T) {
+	shrinkResponseCap(t, 4096)
+	padded := gitlabCommitsBody + strings.Repeat(" ", 8192)
+	for _, chunked := range []bool{false, true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if chunked {
+				w.(http.Flusher).Flush()
+			} else {
+				w.Header().Set("Content-Length", strconv.Itoa(len(padded)))
+			}
+			_, _ = w.Write([]byte(padded))
+		}))
+		c := newTestClient(t, srv.URL, 100)
+		res, err := c.Collect(context.Background(), model.Query{
+			Author: "octocat", Scope: model.ScopeRepos, Repos: []string{"acme/padded"},
+		})
+		srv.Close()
+		if !errors.Is(err, httpcap.ErrResponseTooLarge) {
+			t.Fatalf("chunked=%v: err = %v (commits %d), want the response size cap error", chunked, err, res.Count)
+		}
 	}
 }
 

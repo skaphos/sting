@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +66,36 @@ func TestOversizedResponseStopsWithCapErrorAndKeepsEvidence(t *testing.T) {
 	}
 }
 
+// TestPaddedOversizedResponseIsRejected: a complete, valid commit array
+// followed by whitespace that takes the body over the cap must still be
+// refused. go-github decodes with json.Decoder, which stops at the end of the
+// first value and would otherwise accept the array without seeing the
+// overflow. Both a declared length and a chunked body are covered.
+func TestPaddedOversizedResponseIsRejected(t *testing.T) {
+	shrinkResponseCap(t, 4096)
+	padded := capTestCommits + strings.Repeat(" ", 8192)
+	for _, chunked := range []bool{false, true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if chunked {
+				w.(http.Flusher).Flush()
+			} else {
+				w.Header().Set("Content-Length", strconv.Itoa(len(padded)))
+			}
+			_, _ = w.Write([]byte(padded))
+		}))
+		c := newTestClient(t, srv.URL, 100)
+		res, err := c.Collect(context.Background(), model.Query{
+			Author: "octocat", Scope: model.ScopeRepos, Repos: []string{"acme/padded"},
+			Since: time.Date(2026, 7, 18, 0, 0, 0, 0, time.UTC), Until: time.Date(2026, 7, 25, 0, 0, 0, 0, time.UTC),
+		})
+		srv.Close()
+		if !errors.Is(err, httpcap.ErrResponseTooLarge) {
+			t.Fatalf("chunked=%v: err = %v (commits %d), want the response size cap error", chunked, err, res.Count)
+		}
+	}
+}
+
 // TestResponseCapLeavesNormalResponsesAlone pins that the cap is invisible to
 // ordinary responses, metered or not.
 func TestResponseCapLeavesNormalResponsesAlone(t *testing.T) {
@@ -86,6 +117,22 @@ func TestResponseCapLeavesNormalResponsesAlone(t *testing.T) {
 		})
 		if err != nil || res.Count != 1 || res.Truncated {
 			t.Fatalf("opts=%d: res=%+v err=%v; want one clean commit", len(opts), res, err)
+		}
+	}
+}
+
+func TestIsTimeoutProviderError(t *testing.T) {
+	timedOut := model.PRDisclosure{Kind: "provider-error", Reason: "Repository collection stopped: " + prErrorReason(context.DeadlineExceeded)}
+	if !IsTimeoutProviderError(timedOut) {
+		t.Errorf("deadline provider-error not recognised: %+v", timedOut)
+	}
+	for _, d := range []model.PRDisclosure{
+		{Kind: "provider-error", Reason: "Repository collection stopped: " + prErrorReason(errors.New("boom"))},
+		{Kind: "provider-error", Reason: "list PRs acme/x: " + prErrorReason(context.Canceled)},
+		{Kind: "history-incomplete", Reason: "Lifecycle retrieval stopped: " + prErrorReason(context.DeadlineExceeded)},
+	} {
+		if IsTimeoutProviderError(d) {
+			t.Errorf("non-deadline disclosure matched: %+v", d)
 		}
 	}
 }

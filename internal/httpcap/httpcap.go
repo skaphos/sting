@@ -11,6 +11,7 @@
 package httpcap
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -64,9 +65,15 @@ func NewTransport(next http.RoundTripper, limit int64) *Transport {
 	return &Transport{next: next, limit: limit}
 }
 
-// RoundTrip dispatches req and wraps the response body in a counting reader.
-// A declared Content-Length above the cap is rejected before any of the body
-// is read; an undeclared or understated length is caught while reading.
+// RoundTrip dispatches req and reads the whole response body, up to the cap,
+// before handing the response on. A declared Content-Length above the cap is
+// rejected before any of the body is read; an undeclared or understated length
+// is caught while reading, so an oversized body always fails the round trip.
+//
+// The body is read up front rather than streamed because a streaming decoder
+// stops at the end of the first JSON value: a short valid document padded past
+// the cap would decode cleanly and the overflow would never be seen. Holding at
+// most limit+1 bytes keeps memory bounded by the cap, which is the point of it.
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.next.RoundTrip(req)
 	if err != nil || resp == nil || resp.Body == nil {
@@ -77,8 +84,40 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		_ = resp.Body.Close()
 		return nil, tooLarge
 	}
-	resp.Body = &cappedBody{rc: resp.Body, remaining: t.limit, err: tooLarge}
+	body, err := readCapped(&cappedBody{rc: resp.Body, remaining: t.limit, err: tooLarge}, resp.ContentLength, t.limit)
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
 	return resp, nil
+}
+
+// readCapped reads r to the end. Its buffer starts at the declared length (or
+// a small default) and grows by doubling, but never beyond limit+1 bytes, so an
+// oversized body costs no more memory than the cap allows.
+func readCapped(r io.Reader, declared, limit int64) ([]byte, error) {
+	size := int64(512)
+	if declared >= 0 {
+		size = declared + 1
+	}
+	size = min(size, limit+1)
+	buf := make([]byte, 0, size)
+	for {
+		if len(buf) == cap(buf) {
+			grown := min(int64(cap(buf))*2, limit+1)
+			buf = append(make([]byte, 0, grown), buf...)
+		}
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 }
 
 func redactedURL(req *http.Request) string {

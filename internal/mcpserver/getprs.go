@@ -54,9 +54,9 @@ func (h *handler) getPRs(ctx context.Context, call *mcp.CallToolRequest, in GetP
 	cctx, end := h.begin(ctx, call)
 	defer end()
 	out, err = collectPRs(cctx, h.cfg, q, h.report())
-	if err != nil && out.SchemaVersion != "" && deadlineHit(cctx) {
+	if out.SchemaVersion != "" && deadlineHit(cctx, err) {
 		out.Truncated = true
-		out.Disclosures = append(out.Disclosures, h.deadlinePRDisclosure())
+		out.Disclosures = append(withoutTimeoutFailures(out.Disclosures), h.deadlinePRDisclosure())
 		err = nil
 	}
 	err = deadlineCause(cctx, err)
