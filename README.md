@@ -560,7 +560,7 @@ the token (`403`/`404`/`410`/`451`) — is **skipped** rather than aborting the
 whole scan, so one bad repo can no longer sink an entire org query. Skipped
 repos are reported in the result: a `skipped` array in JSON (each entry has a
 `repo` and a `reason`) and a **Skipped** line in Markdown. Global failures
-(rate limits, auth, server errors) still abort, since continuing would only
+(rate limits sting cannot wait out, auth, server errors) still abort, since continuing would only
 retrip them on every remaining repo. The GitLab `org` scope skips unreadable
 projects the same way. The explicit `repos` scope does **not** skip: a repo you
 named yourself fails loudly so a typo or access gap is not silently dropped.
@@ -588,8 +588,8 @@ repos. To reach a **private** org via the search index, scope the query by
 combining `search` with `--org` (or `--repos`):
 
 ```sh
-# Adds `org:Alaska-Airlines-Shared` to the search query.
-sting --author mfacenet --scope search --org Alaska-Airlines-Shared --window 7d
+# Adds `org:acme` to the search query.
+sting --author octocat --scope search --org acme --window 7d
 ```
 
 `--author` accepts either a GitHub login or a commit email. An email is
@@ -614,7 +614,8 @@ but is subject to the indexing caveats above and never sees unmerged PR-branch
 work. GitLab has no search scope. When search reports incomplete or capped
 results, on GitLab, or when you need `--prs`, use `--scope org --org
 acme`, which lists commits per repo directly and costs at least one request per
-repo pushed inside the window (more with `--prs`). If a run stops at the
+scanned repo: on GitHub, every repo pushed since a day before the window start
+(every repo with `--prs`); on GitLab, every group project. If a run stops at the
 request ceiling, raise `--max-requests` (MCP: `max_requests`) or narrow the
 window; on GitHub without `--prs`, search scope with an org also helps.
 
@@ -639,8 +640,9 @@ request costs, and separate discovery/evidence completeness. Defaults are 100 PR
 500 requests; explicit zero disables the selected cap. Lifecycle history uses extra
 budgeted requests per candidate whose record could still hold an in-window action; a PR last
 updated before the window is skipped without a request, because opening, merging, closing, and
-reopening each advance that timestamp. Discovery uses the same bound: search adds an
-`updated:>=` qualifier (window start less one day) and repository listings page by most recent
+reopening each advance that timestamp. Discovery uses the same bound: for the default `any`
+and the `closed` time bases search adds an `updated:>=` qualifier (window start less one day;
+the other bases search their own date range) and repository listings page by most recent
 update, stopping at the first record last updated before the window, so cost tracks PRs touched
 since the window start rather than the whole history. Runs that skip records this way say so,
 and how many history reads were skipped, in a `history-bounded` disclosure. A PR closed or
@@ -657,7 +659,9 @@ Repository activity also supports `sting prs --scope repos --repos acme/api,acme
 without an author filter. `sting prs --scope org --org acme` discovers PRs through the search
 index with an `org:` qualifier, so its cost follows the matching PRs rather than the number of
 repositories in the org; it covers credential-visible repositories and, like any search, is
-capped at 1,000 candidates per query and disclosed as `search-capped` when it is. Search scope
+capped at 1,000 candidates per query and disclosed as `search-capped` when it is. Search records
+carry no base or head ref and no requested reviewers; each record lists them in `missing_fields`,
+and `--scope repos` lists PRs with them. Search scope
 also accepts no author when `--org` or `--repos` bounds it. Authentication and rate-limit failures stop
 collection while preserving evidence. Each scope uses the configured activity window.
 

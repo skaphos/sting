@@ -99,7 +99,9 @@ func prInboxNextAction(kind string) string {
 func prNextAction(kind string) string {
 	switch kind {
 	case "request-budget":
-		return "Raise max_requests (--max-requests on the CLI), narrow the targets (for windowed PR activity, also the window), or, for windowed PR activity by one author, use search scope with an org, then re-run."
+		// No scope switch: org scope already discovers through org-qualified
+		// search, and search scope applies the same window bounds.
+		return "Raise max_requests (--max-requests on the CLI), or narrow the targets (for windowed PR activity, also the window), then re-run."
 	case "result-limit":
 		return "Raise max_prs or narrow the targets to collect the remaining PRs."
 	case "search-capped":
