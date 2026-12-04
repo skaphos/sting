@@ -355,11 +355,13 @@ scan.
 Every query is also bounded by a request ceiling (`max_requests`, default 500).
 Reaching it returns the evidence gathered so far rather than aborting, so a
 bounded run still exits `0`. JSON and Markdown report the consumed request cost
-and a `budget-bounded` disclosure with the reason and next safe action. When
-per-commit detail (`--stats`, `--files`, `--diffs`) is requested and the
-remaining budget cannot cover every commit, detail is fetched only for the
-first commits in result order, and an `enrichment-partial` disclosure states
-how many ("detail fetched for k of n commits"). If a
+and a `budget-bounded` disclosure with the reason and next safe action. On
+GitHub, when per-commit detail (`--stats`, `--files`, `--diffs`) is requested
+and the ceiling is reached before every commit's detail is fetched, detail is
+fetched in result order and an `enrichment-partial` disclosure states how many
+leading commits are guaranteed complete ("complete detail for the first k of n
+commits"); later commits may carry complete, partial or no detail. GitLab
+reports only the `budget-bounded` disclosure in that case. If a
 provider fails after gathering has begun, sting emits the partial evidence and
 still reports the provider error; it does not replace gathered commits with an
 empty result.

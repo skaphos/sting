@@ -242,11 +242,21 @@ func TestCommitDetailPartialReportsTheNumbers(t *testing.T) {
 	if got.Kind != model.DisclosureEnrichmentPartial {
 		t.Errorf("Kind = %q, want %q", got.Kind, model.DisclosureEnrichmentPartial)
 	}
-	if !strings.Contains(got.Reason, "Detail fetched for 30 of 100 commits") {
-		t.Errorf("reason omits the enriched count: %q", got.Reason)
+	if !strings.Contains(got.Reason, "Complete detail for the first 30 of 100 commits") {
+		t.Errorf("reason omits the complete-prefix count: %q", got.Reason)
 	}
 	if !strings.Contains(got.Reason, "first 30 commits in result order") {
-		t.Errorf("reason does not say which commits were enriched: %q", got.Reason)
+		t.Errorf("reason does not say which commits are complete: %q", got.Reason)
+	}
+	// Only the prefix is guaranteed: later commits can be fully fetched too,
+	// and diffs inside the prefix can still be cut by the patch size limit.
+	for _, want := range []string{"complete, partial or no detail", "patch size limit"} {
+		if !strings.Contains(got.Reason, want) {
+			t.Errorf("reason omits %q: %q", want, got.Reason)
+		}
+	}
+	if strings.Contains(got.Reason, "stats, files and diffs are complete") {
+		t.Errorf("reason claims every detail kind regardless of what was requested: %q", got.Reason)
 	}
 }
 

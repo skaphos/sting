@@ -17,13 +17,18 @@ import (
 // detailTransport serves one search page of n commits (sha0..sha{n-1}, in
 // result order) and per-commit detail whose stats identify the commit, so a
 // test can tell exactly which commits were enriched. filePages > 1 splits every
-// commit's file list across that many detail pages. failDetail makes every
-// detail request fail with a server error.
+// commit's file list across that many detail pages; filePagesOf overrides it
+// per commit index. failDetail makes every detail request fail with a server
+// error. redirect answers every detail request first with a 301 to the same
+// URL, as GitHub does for a renamed repository, so each detail call costs two
+// counted requests.
 type detailTransport struct {
-	n          int
-	perPage    int
-	filePages  int
-	failDetail bool
+	n           int
+	perPage     int
+	filePages   int
+	filePagesOf map[int]int
+	failDetail  bool
+	redirect    bool
 
 	mu      sync.Mutex
 	details int
@@ -63,12 +68,26 @@ func (d *detailTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			body = `{"message":"boom"}`
 			break
 		}
+		if d.redirect && req.URL.Query().Get("moved") == "" {
+			moved := *req.URL
+			mq := moved.Query()
+			mq.Set("moved", "1")
+			moved.RawQuery = mq.Encode()
+			header.Set("Location", moved.String())
+			status = http.StatusMovedPermanently
+			body = `{"message":"Moved Permanently"}`
+			break
+		}
 		sha := path.Base(p)
 		var idx int
 		_, _ = fmt.Sscanf(sha, "sha%d", &idx)
 		body = fmt.Sprintf(`{"sha":%q,"stats":{"additions":%d,"deletions":0,"total":%d},`+
 			`"files":[{"filename":"%s-p%d.go","status":"modified"}]}`, sha, idx+1, idx+1, sha, page)
-		if page < d.filePages {
+		pages := d.filePages
+		if v, ok := d.filePagesOf[idx]; ok {
+			pages = v
+		}
+		if page < pages {
 			header.Set("Link", fmt.Sprintf(`<https://api.github.com/x?page=%d>; rel="next"`, page+1))
 		}
 	default:
@@ -151,8 +170,8 @@ func TestEnrichDetailsTightBudgetIsDeterministic(t *testing.T) {
 			t.Errorf("run %d: missing budget-bounded disclosure: %+v", run, res.Disclosures)
 		}
 		d, ok := commitDetailDisclosure(res)
-		if !ok || !strings.Contains(d.Reason, "Detail fetched for 30 of 100 commits") {
-			t.Errorf("run %d: enrichment disclosure = %+v, want detail fetched for 30 of 100", run, d)
+		if !ok || !strings.Contains(d.Reason, "Complete detail for the first 30 of 100 commits") {
+			t.Errorf("run %d: enrichment disclosure = %+v, want complete detail for the first 30 of 100", run, d)
 		}
 		if t.Failed() {
 			return
@@ -182,8 +201,8 @@ func TestEnrichDetailsZeroRemainingBudget(t *testing.T) {
 	if !res.Truncated || !hasDisclosure(res.Disclosures, model.DisclosureBudgetBounded) {
 		t.Errorf("Truncated = %v, disclosures = %+v; want a budget-bounded result", res.Truncated, res.Disclosures)
 	}
-	if d, ok := commitDetailDisclosure(res); !ok || !strings.Contains(d.Reason, "Detail fetched for 0 of 10 commits") {
-		t.Errorf("enrichment disclosure = %+v, want detail fetched for 0 of 10", d)
+	if d, ok := commitDetailDisclosure(res); !ok || !strings.Contains(d.Reason, "Complete detail for the first 0 of 10 commits") {
+		t.Errorf("enrichment disclosure = %+v, want complete detail for the first 0 of 10", d)
 	}
 }
 
@@ -205,8 +224,8 @@ func TestEnrichDetailsDiscoveryExhaustsBudget(t *testing.T) {
 	if got := tr.detailRequests(); got != 0 {
 		t.Errorf("issued %d detail requests, want 0", got)
 	}
-	if d, ok := commitDetailDisclosure(res); !ok || !strings.Contains(d.Reason, "Detail fetched for 0 of 20 commits") {
-		t.Errorf("enrichment disclosure = %+v, want detail fetched for 0 of 20", d)
+	if d, ok := commitDetailDisclosure(res); !ok || !strings.Contains(d.Reason, "Complete detail for the first 0 of 20 commits") {
+		t.Errorf("enrichment disclosure = %+v, want complete detail for the first 0 of 20", d)
 	}
 }
 
@@ -281,12 +300,92 @@ func TestEnrichDetailsPaginatedFilesUnderBudget(t *testing.T) {
 		if got := c.Cost().Consumed; got != ceiling {
 			t.Errorf("run %d: consumed %d, want %d", run, got, ceiling)
 		}
-		if d, ok := commitDetailDisclosure(res); !ok || !strings.Contains(d.Reason, "Detail fetched for 2 of 5 commits") {
-			t.Errorf("run %d: enrichment disclosure = %+v, want detail fetched for 2 of 5", run, d)
+		if d, ok := commitDetailDisclosure(res); !ok || !strings.Contains(d.Reason, "Complete detail for the first 2 of 5 commits") {
+			t.Errorf("run %d: enrichment disclosure = %+v, want complete detail for the first 2 of 5", run, d)
 		}
 		if t.Failed() {
 			return
 		}
+	}
+}
+
+// TestEnrichDetailsRedirectedDetailIsDeterministic: every detail call is
+// redirected (a renamed repository), so each costs two counted requests rather
+// than one. Neither a tight ceiling (fetched one by one) nor a looser one
+// (fetched in concurrent batches) may let the enriched set depend on which
+// request won a race, and the reported prefix must match what was fetched.
+func TestEnrichDetailsRedirectedDetailIsDeterministic(t *testing.T) {
+	cases := []struct {
+		name     string
+		commits  int
+		detail   int // budget left for detail after the search page
+		complete int
+	}{
+		// 7 units: three commits at two each, then the fourth's first hop
+		// is paid for and its redirect refused.
+		{"tight", 10, 7, 3},
+		// 40 units at two each cover exactly twenty commits.
+		{"batched", 30, 40, 20},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ceiling := 1 + tc.detail
+			for run := range 20 {
+				tr := &detailTransport{n: tc.commits, perPage: 100, redirect: true}
+				c := budgetedQueryClient(tr, 100, ceiling)
+				q := authorQuery(model.ScopeSearch)
+				q.IncludeStats = true
+
+				res, err := c.Collect(context.Background(), q)
+				if err != nil {
+					t.Fatalf("run %d: a budget stop must be a result, not an error: %v", run, err)
+				}
+				if res.Count != tc.commits {
+					t.Fatalf("run %d: Count = %d, want %d", run, res.Count, tc.commits)
+				}
+				enrichedPrefix(t, res.Commits, tc.complete)
+				if got := c.Cost().Consumed; got > ceiling {
+					t.Errorf("run %d: consumed %d, over the ceiling %d", run, got, ceiling)
+				}
+				want := fmt.Sprintf("Complete detail for the first %d of %d commits", tc.complete, tc.commits)
+				if d, ok := commitDetailDisclosure(res); !ok || !strings.Contains(d.Reason, want) {
+					t.Errorf("run %d: enrichment disclosure = %+v, want %q", run, d, want)
+				}
+				if t.Failed() {
+					return
+				}
+			}
+		})
+	}
+}
+
+// TestEnrichDetailsMixedPaginationReportsOnlyTheCompletePrefix: the first
+// commit's files span two pages and the second's one. With two requests left,
+// both first pages are fetched and the first commit's second page is refused,
+// so the guaranteed prefix is empty even though the second commit is complete.
+// The count must not overstate the prefix, and the fetched detail is kept.
+func TestEnrichDetailsMixedPaginationReportsOnlyTheCompletePrefix(t *testing.T) {
+	tr := &detailTransport{n: 2, perPage: 100, filePagesOf: map[int]int{0: 2, 1: 1}}
+	c := budgetedQueryClient(tr, 100, 1+2)
+	q := authorQuery(model.ScopeSearch)
+	q.IncludeFiles = true
+
+	res, err := c.Collect(context.Background(), q)
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if got := len(res.Commits[0].Files); got != 1 {
+		t.Errorf("Commits[0] has %d files, want the 1 from its first page", got)
+	}
+	if cm := res.Commits[1]; cm.Additions != 2 || len(cm.Files) != 1 {
+		t.Errorf("Commits[1] = %+v, want its complete detail kept", cm)
+	}
+	d, ok := commitDetailDisclosure(res)
+	if !ok || !strings.Contains(d.Reason, "Complete detail for the first 0 of 2 commits") {
+		t.Errorf("enrichment disclosure = %+v, want complete detail for the first 0 of 2", d)
+	}
+	if !strings.Contains(d.Reason, "complete, partial or no detail") {
+		t.Errorf("disclosure must allow later commits to be complete: %q", d.Reason)
 	}
 }
 

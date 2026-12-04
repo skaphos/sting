@@ -299,9 +299,9 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 	// with Truncated set to signal that it is incomplete, so a caller can use
 	// the partial evidence instead of throwing it away.
 	//
-	// Under a request ceiling, enrichment covers only the commits the remaining
-	// budget can pay for, taken in result order; an enrichment-partial
-	// disclosure then states how many of them carry complete detail.
+	// Under a request ceiling, enrichment proceeds in result order and stops
+	// where the budget runs out; an enrichment-partial disclosure then states
+	// how long the prefix of commits with complete detail is.
 	var (
 		enrichErr error
 		enriched  int
@@ -719,20 +719,29 @@ func remainingQuery(q model.Query, have int) model.Query {
 	return q
 }
 
-// enrichDetails fills commit stats/files/diffs and reports how many commits
-// received their complete detail. Those commits are always a prefix of commits
-// in result order.
+// maxDetailRequestCost is the most counted requests one GetCommit call can
+// take. The budget transport counts every round trip, and net/http follows
+// redirects on its own — a renamed repository answers every detail call with
+// one — sending at most ten requests per call before it gives up on a redirect
+// chain. A concurrent batch that reserves this much per call can never be
+// refused by the ceiling part way through.
+const maxDetailRequestCost = 10
+
+// enrichDetails fills commit stats/files/diffs and returns the length of the
+// prefix of commits, in result order, that carry their complete requested
+// detail. Commits after that prefix may carry complete, partial or no detail.
 //
-// It checks the request budget before dispatch rather than letting the
-// transport refuse requests mid-fan-out: only the first min(len(commits),
-// remaining) commits are enriched, so which commits carry detail is decided by
-// their position in the result, never by which concurrent request lost a race
-// for the last unit of capacity. Each of those commits costs exactly one
-// request for its first detail page, so that batch is always fully paid for.
-// Under a ceiling, the extra file pages a large commit needs are then fetched
-// in result order with a check before each one, because concurrent paginating
-// workers would race for capacity and make the retained evidence
-// nondeterministic. A stop there keeps the pages already fetched.
+// Under a ceiling, which commits get detail must be decided by their position
+// in the result, never by which concurrent request lost a race for the last
+// unit of capacity. A detail call usually costs one request but can cost up to
+// maxDetailRequestCost when it is redirected, so first pages are fetched
+// concurrently only in batches the remaining budget covers at that worst case;
+// once it cannot cover even one, they are fetched one at a time in result
+// order with a check before each, and the first refusal ends the pass. The
+// extra file pages a large commit needs are then fetched in result order with
+// a check before each one. A stop anywhere keeps the pages already fetched,
+// and the returned count is measured from what was fetched, not predicted from
+// the budget.
 //
 // When the ceiling leaves commits without complete detail it returns
 // apibudget.ErrBudgetExceeded alongside the count. Any other failure cancels
@@ -740,36 +749,75 @@ func remainingQuery(q model.Query, have int) model.Query {
 // something to skip per commit. Each worker writes only its own slice element,
 // so the result order is unchanged.
 func (c *Client) enrichDetails(ctx context.Context, commits []model.Commit, q model.Query) (int, error) {
-	remaining := c.budgetRemaining()
-	capped := remaining != math.MaxInt
-	n := min(len(commits), remaining)
-	states := make([]detailState, n)
-
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(c.concurrency)
-	for i := range n {
-		g.Go(func() error {
-			// Uncapped, a worker follows every page itself; capped, it takes
-			// only the first page, which the pre-check has already paid for.
-			return c.fetchDetails(gctx, &commits[i], q, &states[i], capped, false)
-		})
-	}
-	if err := g.Wait(); err != nil {
-		return 0, err
+	states := make([]detailState, len(commits))
+	if c.budgetRemaining() == math.MaxInt {
+		// Uncapped, every worker follows all of its commit's pages itself.
+		if err := c.detailBatch(ctx, commits, q, states, false); err != nil {
+			return completePrefix(states), err
+		}
+		return len(commits), nil
 	}
 
-	for i := range n {
+	first := 0 // commits[:first] have their first detail page
+	for first < len(commits) {
+		remaining := c.budgetRemaining()
+		if remaining <= 0 {
+			break
+		}
+		if n := min(len(commits)-first, remaining/maxDetailRequestCost); n > 0 {
+			if err := c.detailBatch(ctx, commits[first:first+n], q, states[first:first+n], true); err != nil {
+				return completePrefix(states), err
+			}
+			first += n
+			continue
+		}
+		err := c.fetchDetails(ctx, &commits[first], q, &states[first], true, true)
+		if errors.Is(err, apibudget.ErrBudgetExceeded) {
+			break
+		}
+		if err != nil {
+			return completePrefix(states), err
+		}
+		first++
+	}
+
+	for i := range first {
 		if states[i].next == 0 {
 			continue
 		}
 		if err := c.fetchDetails(ctx, &commits[i], q, &states[i], false, true); err != nil {
-			return i, err
+			return completePrefix(states), err
 		}
 	}
-	if n < len(commits) {
-		return n, apibudget.ErrBudgetExceeded
+	if k := completePrefix(states); k < len(commits) {
+		return k, apibudget.ErrBudgetExceeded
 	}
-	return n, nil
+	return len(commits), nil
+}
+
+// detailBatch fetches detail for every commit concurrently, bounded by
+// c.concurrency: only the first page each with onePage, every page otherwise.
+// The first failure cancels the rest.
+func (c *Client) detailBatch(ctx context.Context, commits []model.Commit, q model.Query, states []detailState, onePage bool) error {
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(c.concurrency)
+	for i := range commits {
+		g.Go(func() error {
+			return c.fetchDetails(gctx, &commits[i], q, &states[i], onePage, false)
+		})
+	}
+	return g.Wait()
+}
+
+// completePrefix counts the leading commits whose detail is complete: at least
+// one page fetched and no further page outstanding.
+func completePrefix(states []detailState) int {
+	for i, st := range states {
+		if st.pages == 0 || st.next != 0 {
+			return i
+		}
+	}
+	return len(states)
 }
 
 // detailState carries one commit's detail pagination between fetchDetails
