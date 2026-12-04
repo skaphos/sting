@@ -17,9 +17,13 @@ import (
 
 // mapKeyring is an in-memory KeyringBackend whose misses wrap keyring.ErrNotFound
 // like the real wrapper. setErr / deleteErr force failures on those operations.
+// setErrs, when non-empty, supplies the result of successive Set calls (a nil
+// entry lets that call succeed); getErr forces Get failures.
 type mapKeyring struct {
 	secrets   map[string]string
 	setErr    error
+	setErrs   []error
+	getErr    error
 	deleteErr error
 }
 
@@ -29,11 +33,21 @@ func (m *mapKeyring) Set(service, user, secret string) error {
 	if m.setErr != nil {
 		return m.setErr
 	}
+	if len(m.setErrs) > 0 {
+		err := m.setErrs[0]
+		m.setErrs = m.setErrs[1:]
+		if err != nil {
+			return err
+		}
+	}
 	m.secrets[service+"/"+user] = secret
 	return nil
 }
 
 func (m *mapKeyring) Get(service, user string) (string, error) {
+	if m.getErr != nil {
+		return "", m.getErr
+	}
 	if v, ok := m.secrets[service+"/"+user]; ok {
 		return v, nil
 	}
@@ -365,6 +379,68 @@ func TestSaveWriteFailureRestoresPreviousEntry(t *testing.T) {
 		// In memory the record again matches hosts.yml on disk.
 		if tok, src := mustLoad(t, s); tok.AccessToken != "file-saved" || tok.Username != "account-a" || src != SourceFile {
 			t.Errorf("expected the on-disk file credential, got type=%s user=%q src=%s", tok.Type, tok.Username, src)
+		}
+		// The slot was empty before, so the new token must not linger in it.
+		if kr.has(ghSvc, "oauth") {
+			t.Error("expected the new keyring token to be removed after the marker write failed")
+		}
+	})
+
+	t.Run("same-type keyring replacement is rolled back", func(t *testing.T) {
+		dir := t.TempDir()
+		kr := newMapKeyring()
+		s := WithKeyringForTest(kr, dir)
+		mustSave(t, s, Token{Type: TokenTypeOAuth, AccessToken: "tok-a", Username: "account-a"}, true)
+
+		breakHostsWrites(t, s, dir)
+		_, err := s.Save(context.Background(), ProviderGitHub, "github.com", Token{Type: TokenTypeOAuth, AccessToken: "tok-b", Username: "account-b"}, true)
+		if err == nil || errors.Is(err, ErrKeyringRollbackFailed) {
+			t.Fatalf("expected a marker write failure with a clean rollback, got %v", err)
+		}
+		if got := kr.secrets[ghSvc+"/oauth"]; got != "tok-a" {
+			t.Error("expected account-a's token to be back in the keyring")
+		}
+		for _, st := range []Store{s, WithKeyringForTest(kr, dir)} {
+			if tok, src := mustLoad(t, st); tok.AccessToken != "tok-a" || src != SourceKeyring {
+				t.Errorf("expected account-a's token, got src=%s", src)
+			}
+		}
+	})
+
+	rollbackFails := []struct {
+		name  string
+		setup func(kr *mapKeyring)
+	}{
+		{"restore write fails", func(kr *mapKeyring) { kr.setErrs = []error{nil, errors.New("keyring is locked")} }},
+		{"previous value unreadable", func(kr *mapKeyring) { kr.getErr = errors.New("keyring is locked") }},
+	}
+	for _, tc := range rollbackFails {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			kr := newMapKeyring()
+			s := WithKeyringForTest(kr, dir)
+			mustSave(t, s, Token{Type: TokenTypeOAuth, AccessToken: "tok-a", Username: "account-a"}, true)
+
+			breakHostsWrites(t, s, dir)
+			tc.setup(kr)
+			_, err := s.Save(context.Background(), ProviderGitHub, "github.com", Token{Type: TokenTypeOAuth, AccessToken: "tok-b", Username: "account-b"}, true)
+			if !errors.Is(err, ErrKeyringRollbackFailed) {
+				t.Fatalf("expected ErrKeyringRollbackFailed, got %v", err)
+			}
+			if msg := err.Error(); strings.Contains(msg, "tok-a") || strings.Contains(msg, "tok-b") || !strings.Contains(msg, "logout") {
+				t.Errorf("error must advise logging out and must not include tokens, got: %v", err)
+			}
+		})
+	}
+
+	t.Run("removing the new token fails", func(t *testing.T) {
+		dir := t.TempDir()
+		kr := newMapKeyring()
+		s := WithKeyringForTest(kr, dir)
+		breakHostsWrites(t, s, dir)
+		kr.deleteErr = errors.New("keyring is locked")
+		if _, err := s.Save(context.Background(), ProviderGitHub, "github.com", Token{AccessToken: "tok-new"}, true); !errors.Is(err, ErrKeyringRollbackFailed) {
+			t.Fatalf("expected ErrKeyringRollbackFailed, got %v", err)
 		}
 	})
 }

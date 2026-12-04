@@ -74,6 +74,12 @@ var ErrKeyringWriteIndeterminate = errors.New("the keyring write timed out and m
 // yet it still sits in the keyring, so callers should tell the user.
 var ErrStaleCredential = errors.New("a previously stored credential could not be removed from the system keyring")
 
+// ErrKeyringRollbackFailed marks a Save whose hosts.yml marker write failed
+// after the keyring had already been written, and whose keyring slot could not
+// be put back as it was. The keyring then holds the new token while hosts.yml
+// still describes the previous login, so the user should log out and in again.
+var ErrKeyringRollbackFailed = errors.New("the keyring could not be restored to its previous state")
+
 // ErrNotFound marks a Load that found no credential at all. Callers branch on it
 // with errors.Is to tell a genuine absence apart from a stored credential that
 // exists but could not be read (locked keyring, unreadable file) — the case
@@ -443,6 +449,47 @@ func (s *store) restoreEntry(composite string, prev map[string]string) {
 	s.hosts[composite] = prev
 }
 
+// keyringSlot is what one keyring slot held before Save overwrote it.
+type keyringSlot struct {
+	secret  string
+	present bool
+	readErr error // non-nil: the previous contents are unknown
+}
+
+// readKeyringSlot reads the slot Save is about to overwrite.
+func (s *store) readKeyringSlot(provider Provider, host string, t TokenType) keyringSlot {
+	secret, err := s.kr.Get(s.keyringSvc(provider, host), tokenKeyringUser(t))
+	switch {
+	case err == nil:
+		return keyringSlot{secret: secret, present: true}
+	case isKeyringMiss(err):
+		return keyringSlot{}
+	default:
+		return keyringSlot{readErr: err}
+	}
+}
+
+// restoreKeyringSlot undoes Save's keyring write after the marker could not be
+// written: it writes the previous secret back, or removes the slot if it was
+// empty. It returns an error when that is not possible, including when the
+// previous contents could not be read in the first place.
+func (s *store) restoreKeyringSlot(provider Provider, host string, t TokenType, prev keyringSlot) error {
+	svc, user := s.keyringSvc(provider, host), tokenKeyringUser(t)
+	switch {
+	case prev.readErr != nil:
+		return fmt.Errorf("previous keyring value could not be read: %w", prev.readErr)
+	case prev.present:
+		if err := s.kr.Set(svc, user, prev.secret); err != nil {
+			return fmt.Errorf("keyring restore (%s): %w", t, err)
+		}
+	default:
+		if err := s.kr.Delete(svc, user); !isKeyringMiss(err) {
+			return fmt.Errorf("keyring delete (%s): %w", t, err)
+		}
+	}
+	return nil
+}
+
 // removeKeyringTokens deletes the given token types from the keyring for a
 // host. A miss counts as success; any other failure is reported wrapped in
 // ErrStaleCredential so the caller can tell the user an old secret remains.
@@ -485,7 +532,11 @@ func (s *store) Save(ctx context.Context, provider Provider, host string, tok To
 	//    NewInsecure) is treated as a keyring failure so the file / secureOnly
 	//    logic applies.
 	err := errKeyringDisabled
+	var prevSlot keyringSlot
 	if s.kr != nil && !s.fileOnly {
+		// Remember what the slot held so a failed marker write can put it back:
+		// Set overwrites it, and Load reads it whenever the record names this type.
+		prevSlot = s.readKeyringSlot(provider, host, tokType)
 		err = s.kr.Set(s.keyringSvc(provider, host), tokenKeyringUser(tokType), tok.AccessToken)
 	}
 	if err != nil {
@@ -518,7 +569,10 @@ func (s *store) Save(ctx context.Context, provider Provider, host string, tok To
 	s.setEntry(composite, tok, tokType, false)
 	if writeErr := s.saveInsecureHosts(); writeErr != nil {
 		s.restoreEntry(composite, prevEntry)
-		return false, fmt.Errorf("credential saved to keyring but failed to write hosts.yml marker: %w", writeErr)
+		if rbErr := s.restoreKeyringSlot(provider, host, tokType, prevSlot); rbErr != nil {
+			return false, fmt.Errorf("failed to write hosts.yml marker: %w; %w for %s/%s: %w (the keyring holds the new token while hosts.yml still describes the previous login; run `sting auth logout` for this host and log in again)", writeErr, ErrKeyringRollbackFailed, provider, host, rbErr)
+		}
+		return false, fmt.Errorf("failed to write hosts.yml marker; the keyring was restored to its previous state: %w", writeErr)
 	}
 
 	// Remove the other token type's keyring slot so an older login of the other
