@@ -47,6 +47,20 @@ func TestToolGuidanceSteersTowardCheapScopeAndExplainsBudget(t *testing.T) {
 				t.Errorf("%s description lacks budget guidance: %q", def.tool.Name, d)
 			}
 		}
+		switch def.tool.Name {
+		case "get_commits":
+			if !strings.Contains(d, "GitLab") || !strings.Contains(d, "PR-branch") {
+				t.Errorf("get_commits must limit search to GitHub default-branch work: %q", d)
+			}
+		case "get_pr_inbox":
+			if !strings.Contains(d, "open PR pages") {
+				t.Errorf("get_pr_inbox must disclose per-repository verification cost: %q", d)
+			}
+		case "get_prs":
+			if !strings.Contains(d, "requires an author") {
+				t.Errorf("get_prs must state that search requires an author: %q", d)
+			}
+		}
 		if strings.Contains(d, "most complete") {
 			t.Errorf("%s description still steers toward the expensive scope: %q", def.tool.Name, d)
 		}

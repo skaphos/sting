@@ -15,13 +15,13 @@ import (
 // GetPRInboxInput cannot express activity filters; the SDK rejects unknown properties.
 type GetPRInboxInput struct {
 	Provider    string   `json:"provider,omitempty" jsonschema:"github only"`
-	Scope       string   `json:"scope,omitempty" jsonschema:"search (a few requests; with org it is scoped to that org), repos (at least 1 request per repo), or org (at least 1 request per org repo)"`
+	Scope       string   `json:"scope,omitempty" jsonschema:"search (three paginated relationship searches plus every open PR page of each repo with a hit; with org or repos it is narrowed to them), repos (at least 1 request per repo), or org (at least 1 request per org repo)"`
 	Repos       []string `json:"repos,omitempty"`
 	Org         string   `json:"org,omitempty" jsonschema:"organization; with scope=search it narrows the search to that org, required for scope=org"`
 	User        string   `json:"user,omitempty" jsonschema:"login; omitted resolves sting's authenticated user"`
 	Draft       *bool    `json:"draft,omitempty"`
 	MaxPRs      *int     `json:"max_prs,omitempty"`
-	MaxRequests *int     `json:"max_requests,omitempty" jsonschema:"cap provider requests for this call; defaults to 500, 0 is uncapped. A stop returns partial results marked incomplete: use scope=search with org, or raise it"`
+	MaxRequests *int     `json:"max_requests,omitempty" jsonschema:"cap provider requests for this call; defaults to 500, 0 is uncapped. A stop returns partial results marked incomplete: narrow with org or repos, or raise it"`
 }
 
 var collectPRInbox = func(ctx context.Context, cfg config.Config, q model.PRInboxQuery, opts ...commitclient.Option) (model.PRInboxResult, error) {

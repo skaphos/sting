@@ -545,13 +545,15 @@ Two requirements for any private-org result:
 - **Indexing** — commit search only covers default branches and skips commits
   attributed to an email not linked to the GitHub account.
 
-For one author's work in an org, start with `--scope search --org acme`: it
-costs roughly 1-10 requests (up to 1000 matches) but is subject to the indexing
-caveats above. When search reports incomplete or capped results, fall back to
-`--scope org --org acme`, which lists commits per repo directly and costs at
-least one request per repo pushed inside the window (more with `--include-prs`).
-If a run stops at the request ceiling, raise `--max-requests` (MCP:
-`max_requests`), narrow the window, or switch to search scope with an org.
+On GitHub, for one author's default-branch work in an org, start with
+`--scope search --org acme`: it costs roughly 1-10 requests (up to 1000 matches)
+but is subject to the indexing caveats above and never sees unmerged PR-branch
+work. GitLab has no search scope. When search reports incomplete or capped
+results, on GitLab, or when you need `--include-prs`, use `--scope org --org
+acme`, which lists commits per repo directly and costs at least one request per
+repo pushed inside the window (more with `--include-prs`). If a run stops at the
+request ceiling, raise `--max-requests` (MCP: `max_requests`) or narrow the
+window; on GitHub without `--include-prs`, search scope with an org also helps.
 
 ### Time window
 

@@ -71,7 +71,7 @@ func (s *prSession) note(kind, reason, repo string, number int) {
 func prNextAction(kind string) string {
 	switch kind {
 	case "request-budget":
-		return "Raise max_requests (--max-requests on the CLI), narrow the window or targets, or use search scope with an org, then re-run."
+		return "Raise max_requests (--max-requests on the CLI), narrow the window or targets, or, when filtering by one author, use search scope with an org, then re-run."
 	case "result-limit":
 		return "Raise max_prs or narrow the targets to collect the remaining PRs."
 	case "search-capped":

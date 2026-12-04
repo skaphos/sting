@@ -164,7 +164,7 @@ func BudgetBounded(consumed, ceiling int) model.Disclosure {
 		Kind: model.DisclosureBudgetBounded,
 		Reason: fmt.Sprintf("The request ceiling of %d was reached after %d requests, so gathering "+
 			"stopped early. What had been collected is reported.", ceiling, consumed),
-		NextAction: "Raise max_requests (--max-requests on the CLI), narrow the window, or, when gathering one author's commits across an org, use search scope with an org, which needs far fewer requests.",
+		NextAction: "Raise max_requests (--max-requests on the CLI) or narrow the window to fit the ceiling.",
 	}
 }
 

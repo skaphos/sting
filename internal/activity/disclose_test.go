@@ -237,10 +237,15 @@ func TestBudgetBoundedReportsTheNumbers(t *testing.T) {
 func TestBudgetBoundedNextActionWorksForCLIAndMCPCallers(t *testing.T) {
 	t.Parallel()
 	got := activity.BudgetBounded(37, 40).NextAction
-	for _, want := range []string{"max_requests", "--max-requests", "narrow the window", "search scope"} {
+	for _, want := range []string{"max_requests", "--max-requests", "narrow the window"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("next action omits %q: %q", want, got)
 		}
+	}
+	// The text is shared by GitHub and GitLab collectors and by repo activity,
+	// where search scope does not apply, so it must not recommend it.
+	if strings.Contains(got, "search") {
+		t.Errorf("next action recommends search, which not every caller can use: %q", got)
 	}
 }
 

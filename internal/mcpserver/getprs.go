@@ -16,7 +16,7 @@ import (
 // GetPRsInput is the windowed PR tool input; omitted pointer fields inherit defaults.
 type GetPRsInput struct {
 	Provider    string   `json:"provider,omitempty" jsonschema:"github only"`
-	Scope       string   `json:"scope,omitempty" jsonschema:"search (cheapest; with org about 1-10 requests), repos (at least 1 request per repo), or org (at least 1 request per org repo); every PR found also costs about 1 history request"`
+	Scope       string   `json:"scope,omitempty" jsonschema:"search (requires author; with org about 1-10 requests), repos (at least 1 request per repo), or org (at least 1 request per org repo); every PR found also costs about 1 history request"`
 	Author      string   `json:"author,omitempty" jsonschema:"PR author login, required for search"`
 	Repos       []string `json:"repos,omitempty"`
 	Org         string   `json:"org,omitempty" jsonschema:"organization; with scope=search it narrows the search to that org (preferred for one author's PRs), required for scope=org"`
@@ -28,7 +28,7 @@ type GetPRsInput struct {
 	Role        string   `json:"role,omitempty" jsonschema:"author only"`
 	Draft       *bool    `json:"draft,omitempty"`
 	MaxPRs      *int     `json:"max_prs,omitempty"`
-	MaxRequests *int     `json:"max_requests,omitempty" jsonschema:"cap provider requests for this call; defaults to 500, 0 is uncapped. A stop returns partial results with a request-budget disclosure: narrow the window, use scope=search with org, or raise it"`
+	MaxRequests *int     `json:"max_requests,omitempty" jsonschema:"cap provider requests for this call; defaults to 500, 0 is uncapped. A stop returns partial results with a request-budget disclosure: narrow the window, raise it, or, with an author, use scope=search with org"`
 }
 
 var collectPRs = func(ctx context.Context, cfg config.Config, q model.PRQuery, opts ...commitclient.Option) (model.PRResult, error) {
