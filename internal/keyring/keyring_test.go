@@ -4,10 +4,17 @@ package keyring
 
 import (
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/zalando/go-keyring"
+
+	"github.com/skaphos/sting/internal/credtest"
 )
+
+// TestMain installs the mock keyring before any test runs, so a test that
+// forgets MockInit can never reach the real system keyring.
+func TestMain(m *testing.M) { os.Exit(credtest.Main(m)) }
 
 // MockInit initializes the underlying keyring with an in-memory mock.
 // Test-only: lives in _test.go so the mock never ships in production binaries.
@@ -66,6 +73,27 @@ func TestGetNotFound(t *testing.T) {
 	_, err := Get("nonexistent-service", "nonexistent-user")
 	if !errors.Is(err, ErrNotFound) {
 		t.Errorf("expected ErrNotFound, got %v", err)
+	}
+}
+
+// TestDeleteNotFoundMapsToSentinel guards logout: deleting a secret that was
+// never stored (e.g. the PAT slot after an OAuth-only login) must surface our
+// ErrNotFound sentinel, as Get does, so callers treat it as already removed.
+func TestDeleteNotFoundMapsToSentinel(t *testing.T) {
+	MockInit()
+
+	err := Delete("nonexistent-service", "nonexistent-user")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if !errors.Is(err, keyring.ErrNotFound) {
+		t.Errorf("expected the underlying keyring.ErrNotFound to stay matchable, got %v", err)
+	}
+
+	// A real backend failure must not be mistaken for a miss.
+	MockInitWithError(errors.New("keyring is locked"))
+	if err := Delete("svc", "user"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("expected a non-miss error for a failing backend, got %v", err)
 	}
 }
 

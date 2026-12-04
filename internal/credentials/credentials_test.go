@@ -12,7 +12,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/skaphos/sting/internal/credtest"
 )
+
+// TestMain confines every test to a throwaway home/config directory and the
+// in-memory mock keyring, so no test can read or delete a real credential.
+func TestMain(m *testing.M) { os.Exit(credtest.Main(m)) }
 
 // failingKeyring is a test backend that never succeeds, forcing the insecure fallback path.
 type failingKeyring struct{}
@@ -305,11 +311,7 @@ func TestSaveAndLoadAccessTokens(t *testing.T) {
 // --- Heavy testing for New(), combined backends, concurrency, errors ---
 
 func TestNewWithIsolatedHome(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("GH_CONFIG_DIR", "")
+	credtest.Isolate(t)
 
 	s, err := New()
 	if err != nil {
@@ -360,14 +362,20 @@ func TestCombinedKeyringAndFile(t *testing.T) {
 // system keyring: Save always falls back to the file (usedInsecure=true) and a
 // secureOnly Save fails deterministically, regardless of host keyring presence.
 func TestNewInsecureForcesFileBackend(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	credtest.Isolate(t)
 
 	s, err := NewInsecure()
 	if err != nil {
 		t.Fatalf("NewInsecure: %v", err)
 	}
+	// Check the wiring, then swap in a fake: NewInsecure still uses the keyring
+	// to clean up older logins, and a test must never reach the real one.
+	backend := s.(*store)
+	if _, ok := backend.kr.(defaultKeyring); !ok || !backend.fileOnly {
+		t.Fatal("NewInsecure must be file-only with the default keyring for cleanup")
+	}
+	kr := newMapKeyring()
+	backend.kr = kr
 
 	tok := Token{Type: TokenTypeOAuth, AccessToken: "insecure-tok", Username: "carol"}
 	usedInsecure, err := s.Save(context.Background(), ProviderGitHub, "github.com", tok, false)
@@ -376,6 +384,9 @@ func TestNewInsecureForcesFileBackend(t *testing.T) {
 	}
 	if !usedInsecure {
 		t.Error("expected NewInsecure to always use the file backend")
+	}
+	if len(kr.secrets) != 0 {
+		t.Error("NewInsecure must not write the keyring")
 	}
 
 	got, src, err := s.Load(context.Background(), ProviderGitHub, "github.com")

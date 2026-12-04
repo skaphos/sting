@@ -130,6 +130,25 @@ sting auth login github
 sting auth login gitlab
 ```
 
+### Where the token is stored
+
+`sting auth` saves the token in the system keyring (macOS Keychain, Windows
+Credential Manager, or the Secret Service on Linux). If the keyring is not
+available, for example on WSL, a headless server, or in a container, the login
+fails and the token is not saved. sting never writes a token in plaintext unless
+you ask it to: re-run the command with `--insecure-storage` to store the token
+unencrypted in `hosts.yml` in sting's config directory (`~/.config/sting/` by
+default), a file readable only by your user.
+
+If the keyring does not respond in time, the login also fails, but the keyring
+may still store the token afterwards. Once the keyring responds, run
+`sting auth logout` for that provider and host and log in again.
+
+```sh
+sting auth github --insecure-storage
+printf '%s\n' "$GITLAB_PAT" | sting auth gitlab --with-token --insecure-storage
+```
+
 > **GitHub token permissions.** sting only reads data, but the GitHub OAuth login
 > requests the classic `repo` scope, which is the narrowest classic scope that
 > reaches private repositories and which also grants **write** access that sting
@@ -174,8 +193,10 @@ For each provider and host, sting picks the most explicit credential available
 1. **Dedicated PAT**: `--token` / `STING_TOKEN` / config `token` (GitLab:
    `--gitlab-token` / `STING_GITLAB_TOKEN` / `gitlab_token`). An empty value
    counts as unset.
-2. **Stored credential** for that host, saved by `sting auth`: system keyring
-   first, then sting's own `hosts.yml`.
+2. **Stored credential** for that host, saved by `sting auth`. Each host has
+   one stored credential: the one from the most recent `sting auth` login,
+   whether it went to the system keyring or to `hosts.yml`, and whether it is an
+   OAuth token or a `--with-token` PAT. A new login replaces the previous one.
 3. **Anonymous**: public data only. Private repositories are silently absent.
 
 sting never reads `GITHUB_TOKEN`, `GITLAB_TOKEN`, or the `gh`/`glab` stored

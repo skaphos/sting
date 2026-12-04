@@ -16,21 +16,21 @@ import (
 	"testing"
 
 	"github.com/skaphos/sting/config"
+	"github.com/skaphos/sting/internal/credtest"
 	"github.com/skaphos/sting/internal/mcpinstall"
 	"github.com/skaphos/sting/model"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
 
-// isolateHome points HOME at a fresh temp dir and clears the env vars that
-// influence runtime auto-detection, so detection finds nothing unless the test
-// creates marker files itself.
+// isolateHome points HOME/USERPROFILE at a fresh temp dir, resets the mock
+// keyring (credtest.Isolate), and clears the env vars that influence runtime
+// auto-detection, so detection finds nothing unless the test creates marker
+// files itself.
 func isolateHome(t *testing.T) string {
 	t.Helper()
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	// os.UserHomeDir reads %USERPROFILE% on Windows, so isolate it too.
-	t.Setenv("USERPROFILE", home)
+	home := credtest.Isolate(t)
+	// Empty means "unset": config lookups fall back to the isolated home.
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("GROK_CONFIG_DIR", "")
 	t.Setenv("OPENCODE_CONFIG_DIR", "")
@@ -676,6 +676,7 @@ func TestAuthStatusOutput_VariousStates(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			isolateHome(t)
 			cmd, out, _ := newCmd()
 			tc.setup(t)
 			defer func() {
@@ -749,6 +750,7 @@ func TestAuthLoginVerboseFormWired(t *testing.T) {
 }
 
 func TestRunQueryNoAuthorShowsHelp(t *testing.T) {
+	isolateHome(t)
 	cmd, out, _ := newCmd()
 	cmd.Short = "test command"
 	registerQueryFlags(cmd)
@@ -800,6 +802,7 @@ func TestQuerySubcommandWiredWithFlags(t *testing.T) {
 }
 
 func TestRunQueryInvalidFormat(t *testing.T) {
+	isolateHome(t)
 	seedValidConfig(t)
 	cmd, _, _ := newCmd()
 	registerQueryFlags(cmd)
@@ -815,6 +818,7 @@ func TestRunQueryInvalidFormat(t *testing.T) {
 }
 
 func TestRunQueryInvalidScope(t *testing.T) {
+	isolateHome(t)
 	seedValidConfig(t)
 	cmd, _, _ := newCmd()
 	registerQueryFlags(cmd)
@@ -830,6 +834,7 @@ func TestRunQueryInvalidScope(t *testing.T) {
 }
 
 func TestRunQueryLoadConfigError(t *testing.T) {
+	isolateHome(t)
 	// Default package viper v has no defaults seeded here, so per_page is 0 and
 	// Validate() fails inside loadConfig.
 	orig := v
@@ -846,6 +851,7 @@ func TestRunQueryLoadConfigError(t *testing.T) {
 }
 
 func TestRunQueryBudgetStopPrintsPartialCommits(t *testing.T) {
+	isolateHome(t)
 	seedValidConfig(t)
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -881,6 +887,7 @@ func TestRunQueryBudgetStopPrintsPartialCommits(t *testing.T) {
 }
 
 func TestRunQueryProviderFailurePrintsPartialCommits(t *testing.T) {
+	isolateHome(t)
 	seedValidConfig(t)
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1255,6 +1262,7 @@ func TestRunInitGitLab_NoCreds(t *testing.T) {
 // --- GitLab auth command tests ---
 
 func TestRunAuthGitLab_SelfHostedRequiresOwnApp(t *testing.T) {
+	isolateHome(t)
 	// Ensure clean globals for this test
 	origID := authGitLabClientID
 	origHost := authGitLabHostname
@@ -1349,7 +1357,7 @@ func TestRunAuthGitLab_WithToken(t *testing.T) {
 	}
 
 	output := out.String()
-	if !strings.Contains(output, "GitLab token stored (insecure fallback)") {
+	if !strings.Contains(output, "GitLab token stored in plaintext hosts.yml (insecure)") {
 		t.Errorf("expected insecure storage message, got:\n%s", output)
 	}
 	if !strings.Contains(output, "Host: gitlab.com") {
@@ -1404,6 +1412,7 @@ func TestRunAuthLogout_SpecificProvider(t *testing.T) {
 }
 
 func TestRunAuthGitLab_WithToken_EmptyInput(t *testing.T) {
+	isolateHome(t)
 	t.Setenv("GH_CONFIG_DIR", t.TempDir())
 
 	orig := authGitLabWithToken

@@ -74,6 +74,8 @@ func Get(service, user string) (string, error) {
 
 // Delete removes a secret from the keyring.
 // It times out after 3 seconds.
+// Returns ErrNotFound (wrapping the underlying not-found error) when the secret
+// does not exist, matching Get, so callers can treat "already gone" as success.
 func Delete(service, user string) error {
 	ch := make(chan error, 1)
 	go func() {
@@ -82,6 +84,9 @@ func Delete(service, user string) error {
 	}()
 	select {
 	case err := <-ch:
+		if errors.Is(err, keyring.ErrNotFound) {
+			return fmt.Errorf("%w: %w", ErrNotFound, err)
+		}
 		return err
 	case <-time.After(3 * time.Second):
 		return &TimeoutError{"timeout while trying to delete secret from keyring"}
