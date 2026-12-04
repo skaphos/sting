@@ -191,6 +191,30 @@ func (g *Governor) reserve(resource string) (hold, reservation, bool) {
 	now := g.clock.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	h := g.holdLocked(resource, now)
+	if h.wait > 0 {
+		return h, reservation{}, false
+	}
+	return h, g.takeLocked(resource), true
+}
+
+// take reserves quota for a request that has waited its bounded rounds and is
+// sent despite a short remaining hold. A hold longer than MaxWait (learned
+// while it waited, say from an in-flight response) still refuses it, and no
+// reservation is taken then.
+func (g *Governor) take(resource string) (hold, reservation, bool) {
+	now := g.clock.Now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	h := g.holdLocked(resource, now)
+	if h.wait > MaxWait {
+		return h, reservation{}, false
+	}
+	return h, g.takeLocked(resource), true
+}
+
+// holdLocked reports how long a request against resource must wait now.
+func (g *Governor) holdLocked(resource string, now time.Time) hold {
 	h := hold{resource: resource}
 	if g.pausedUntil.After(now) {
 		h.wait, h.secondary = g.pausedUntil.Sub(now), true
@@ -213,17 +237,7 @@ func (g *Governor) reserve(resource string) (hold, reservation, bool) {
 			}
 		}
 	}
-	if h.wait > 0 {
-		return h, reservation{}, false
-	}
-	return h, g.takeLocked(resource), true
-}
-
-// take reserves quota for a request that is sent regardless of the hold.
-func (g *Governor) take(resource string) reservation {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.takeLocked(resource)
+	return h
 }
 
 func (g *Governor) takeLocked(resource string) reservation {
@@ -345,6 +359,11 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return t.attempt(req, req.Body)
 	}
 	for retry := 0; ; retry++ {
+		// A request already given up on reports its own cancellation, not a
+		// refusal for a hold it would never have waited out.
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
 		res, resp, err := t.awaitTurn(req, resource)
 		if resp != nil || err != nil {
 			return resp, err
@@ -380,9 +399,10 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // maxWaitRounds bounds how many consecutive holds one request sits through
-// before it is sent regardless. A hold can be renewed while a request waits
-// (other requests spend the fresh window first); after a few rounds GitHub's
-// own answer is better than waiting on.
+// before it is sent despite a short hold. A hold can be renewed while a
+// request waits (other requests spend the fresh window first); after a few
+// rounds GitHub's own answer is better than waiting on. A hold longer than
+// MaxWait still refuses it.
 const maxWaitRounds = MaxRetries + 1
 
 // awaitTurn blocks until req may be sent. It returns a refusal response when
@@ -402,7 +422,11 @@ func (t *transport) awaitTurn(req *http.Request, resource string) (reservation, 
 			return reservation{}, nil, err
 		}
 	}
-	return t.gov.take(resource), nil, nil
+	h, res, ok := t.gov.take(resource)
+	if !ok {
+		return reservation{}, refusal(req, h), nil
+	}
+	return res, nil, nil
 }
 
 // peek reports the current hold for resource without reserving quota.

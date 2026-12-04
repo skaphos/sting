@@ -666,3 +666,73 @@ func TestUncertainFailureStaysCharged(t *testing.T) {
 		})
 	}
 }
+
+func TestCanceledRequestNotReportedAsRefusal(t *testing.T) {
+	s := &stub{reply: func(int, *http.Request) *http.Response {
+		return respond(http.StatusOK, coreHeaders(0, epoch.Add(time.Hour)))
+	}}
+	rt := NewRegistry(newFakeClock()).Governor("k").Transport(s, 0)
+	if _, err := get(t, rt, context.Background(), "/repos/acme/a"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resp, err := get(t, rt, ctx, "/repos/acme/b")
+	if !errors.Is(err, context.Canceled) || resp != nil {
+		t.Fatalf("resp=%v err=%v, want context.Canceled rather than a rate-limit refusal", resp, err)
+	}
+	if s.count() != 1 {
+		t.Errorf("requests = %d, want 1", s.count())
+	}
+}
+
+func TestForcedSendRechecksHold(t *testing.T) {
+	reset := epoch.Add(time.Hour)
+	cases := map[string]*http.Response{
+		"exhausted until reset": respond(http.StatusOK, coreHeaders(0, reset)),
+		"secondary limit":       respond(http.StatusForbidden, map[string]string{"Retry-After": "600"}),
+	}
+	for name, last := range cases {
+		t.Run(name, func(t *testing.T) {
+			clock := newFakeClock()
+			g := newGate("/repos/acme/prime", "/repos/acme/a")
+			gov := NewRegistry(clock).Governor("k")
+			rt := gov.Transport(g, 0)
+			g.answer("/repos/acme/prime", respond(http.StatusOK, coreHeaders(1, reset)))
+			if _, err := get(t, rt, context.Background(), "/repos/acme/prime"); err != nil {
+				t.Fatal(err)
+			}
+			<-g.arrived
+
+			a := launch(t, rt, g, "/repos/acme/a")
+			// c waits behind a; during its last brief wait a's answer reports
+			// a hold far beyond MaxWait, so c must be refused, not sent.
+			sleeps := 0
+			clock.onSleep = func() {
+				sleeps++
+				if sleeps == maxWaitRounds {
+					g.answer("/repos/acme/a", last)
+					if err := <-a; err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			resp, err := get(t, rt, context.Background(), "/repos/acme/c")
+			if err != nil || resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("resp=%v err=%v, want a refusal", resp, err)
+			}
+			if sleeps != maxWaitRounds {
+				t.Errorf("sleeps = %d, want %d", sleeps, maxWaitRounds)
+			}
+			if g.count() != 2 {
+				t.Errorf("requests = %d, want 2: c must not be sent", g.count())
+			}
+			gov.mu.Lock()
+			pending := gov.resources["core"].pending
+			gov.mu.Unlock()
+			if pending != 0 {
+				t.Errorf("pending = %d, want 0: the refusal must hold no reservation", pending)
+			}
+		})
+	}
+}
