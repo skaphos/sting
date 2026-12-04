@@ -20,8 +20,8 @@ type GetPRsInput struct {
 	Author      string   `json:"author,omitempty" jsonschema:"PR author login, required for search"`
 	Repos       []string `json:"repos,omitempty"`
 	Org         string   `json:"org,omitempty"`
-	Since       string   `json:"since,omitempty"`
-	Until       string   `json:"until,omitempty"`
+	Since       string   `json:"since,omitempty" jsonschema:"start of window, RFC3339 or YYYY-MM-DD (UTC start of day); if omitted, window is used"`
+	Until       string   `json:"until,omitempty" jsonschema:"end of window, RFC3339 or YYYY-MM-DD (a date covers the whole UTC day); defaults to now"`
 	Window      string   `json:"window,omitempty"`
 	State       string   `json:"state,omitempty" jsonschema:"current open, merged, closed-unmerged, or all (default)"`
 	TimeBasis   string   `json:"time_basis,omitempty" jsonschema:"created, updated, merged, closed, or any (default); updated uses latest update only"`

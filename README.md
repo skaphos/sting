@@ -18,8 +18,8 @@ PR work. Return structured evidence to an LLM agent or a terminal.
   with your agent runtimes (Claude Code, Codex, OpenCode, Grok).
 
 Configuration is resolved with [viper] (`defaults < config file < env < flags`),
-so dedicated read-only PATs can live in sting's own config instead of relying on
-ambient provider tokens.
+so dedicated PATs (ideally fine-grained, read-only) can live in sting's own
+config instead of relying on ambient provider tokens.
 
 ## Install
 
@@ -129,6 +129,15 @@ sting auth gitlab --hostname gitlab.example.com --client-id <YOUR_ID>
 sting auth login github
 sting auth login gitlab
 ```
+
+> **GitHub token permissions.** sting only reads data, but the GitHub OAuth login
+> requests the classic `repo` scope, which is the narrowest classic scope that
+> reaches private repositories and which also grants **write** access that sting
+> never uses. If you want least privilege, use a **fine-grained personal access
+> token** with read-only repository permissions instead (Metadata, Contents, and
+> Pull requests, all set to Read) through the dedicated-token path (`STING_TOKEN`,
+> `--token`, or `token` in the config file). See
+> [Scopes Sting Needs](docs/oauth-app-registration.md#scopes-sting-needs).
 
 After authenticating you can check status or log out:
 
@@ -578,7 +587,10 @@ but subject to the indexing caveats above.
 ### Time window
 
 `--window` accepts `7d`, `2w`, `48h`, `30m`, etc. `--since`/`--until` accept
-`YYYY-MM-DD` or RFC3339. `--since` overrides `--window`; `--until` defaults to now.
+`YYYY-MM-DD` (interpreted in UTC) or RFC3339. A date-only `--since` is the start of that UTC day and a
+date-only `--until` covers that whole UTC day (through 23:59:59), so
+`--since 2026-05-01 --until 2026-05-15` includes all of May 15. A value with an explicit time is
+used exactly as given. `--since` overrides `--window`; `--until` defaults to now.
 
 ## Pull request activity
 
@@ -602,8 +614,11 @@ explicit targets for credential-visible private work. `include_prs` on commit qu
 still means commit discovery from open PR branches. PR activity is GitHub-only.
 
 Repository activity also supports `sting prs --scope repos --repos acme/api,acme/web`
-without an author filter. `sting prs --scope org --org acme` enumerates accessible repositories
-and discloses individual unreadable targets. Authentication and rate-limit failures stop
+without an author filter. `sting prs --scope org --org acme` discovers PRs through the search
+index with an `org:` qualifier, so its cost follows the matching PRs rather than the number of
+repositories in the org; it covers credential-visible repositories and, like any search, is
+capped at 1,000 candidates per query and disclosed as `search-capped` when it is. Search scope
+also accepts no author when `--org` or `--repos` bounds it. Authentication and rate-limit failures stop
 collection while preserving evidence. Each scope uses the configured activity window.
 
 ## Personal PR inbox

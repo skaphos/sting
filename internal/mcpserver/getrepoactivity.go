@@ -25,8 +25,8 @@ import (
 type GetRepoActivityInput struct {
 	Repo          string `json:"repo" jsonschema:"repository as owner/name; required"`
 	Ref           string `json:"ref,omitempty" jsonschema:"branch or tag to examine; defaults to the repository's default branch"`
-	Since         string `json:"since,omitempty" jsonschema:"start of window, RFC3339 or YYYY-MM-DD; if omitted, window is used"`
-	Until         string `json:"until,omitempty" jsonschema:"end of window, RFC3339 or YYYY-MM-DD; defaults to now"`
+	Since         string `json:"since,omitempty" jsonschema:"start of window, RFC3339 or YYYY-MM-DD (UTC start of day); if omitted, window is used"`
+	Until         string `json:"until,omitempty" jsonschema:"end of window, RFC3339 or YYYY-MM-DD (a date covers the whole UTC day); defaults to now"`
 	Window        string `json:"window,omitempty" jsonschema:"look-back window when since is omitted, e.g. 7d, 2w, 48h; defaults to the server default"`
 	Author        string `json:"author,omitempty" jsonschema:"optional: narrow the commit list to one author; the change set still covers all authors and says so"`
 	IncludeDiffs  *bool  `json:"include_diffs,omitempty" jsonschema:"opt in to bounded patch text in the change set; defaults to false"`
