@@ -177,6 +177,98 @@ func TestPRListingCapKeepsMostRecentlyUpdated(t *testing.T) {
 	}
 }
 
+// mixedMatchFixture lists, in updated-desc order, #2 (opened before the window,
+// closed inside it, so its match needs history) and #1 (opened inside the
+// window, a record match). events serves each PR's lifecycle history.
+func mixedMatchFixture(t *testing.T, perPage int, events http.HandlerFunc) *prFixture {
+	t.Helper()
+	return newPRFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/pulls") {
+			events(w, r)
+			return
+		}
+		closed := prPayload(2)
+		closed["state"] = "closed"
+		closed["created_at"] = "2026-08-01T00:00:00Z"
+		closed["closed_at"] = "2026-08-23T00:00:00Z"
+		closed["updated_at"] = "2026-08-24T00:00:00Z"
+		opened := prPayload(1)
+		opened["created_at"] = "2026-08-20T00:00:00Z"
+		opened["updated_at"] = "2026-08-21T00:00:00Z"
+		items := []any{closed, opened}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		if perPage == 1 {
+			items = items[max(page, 1)-1 : max(page, 1)]
+			if page < 2 {
+				w.Header().Set("Link", fmt.Sprintf("<http://%s/repos/acme/api/pulls?page=2>; rel=\"next\"", r.Host))
+			}
+		}
+		prJSON(t, w, items)
+	})
+}
+
+// Cap admission follows discovery order across record and history matches: a
+// more recently updated PR whose match needs closure history is not displaced
+// by a later record match on the same page, so the kept set does not depend on
+// page size, and the PR left out costs no history request.
+func TestPRCapAdmitsHistoryMatchesInDiscoveryOrder(t *testing.T) {
+	for _, perPage := range []int{1, 2} {
+		f := mixedMatchFixture(t, perPage, func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/issues/2/events") {
+				prJSON(t, w, []any{prEvent(7, "closed", "2026-08-23T00:00:00Z")})
+				return
+			}
+			prJSON(t, w, []any{})
+		})
+		c, err := New("", f.server.URL+"/", perPage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := config.Default().ResolvePRs(config.PRRequest{Scope: "repos", Repos: []string{"acme/api"}, MaxPRs: new(1)}, prClock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.CollectPRs(context.Background(), q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Count != 1 || got.PRs[0].PR.Number != 2 || !got.PRs[0].MatchesComplete {
+			t.Fatalf("per_page=%d kept %+v, want only #2 with its closure", perPage, got.PRs)
+		}
+		if got.Cost.HistoryRequests != 1 || !got.Truncated || got.Coverage.DiscoveryComplete {
+			t.Fatalf("per_page=%d cost=%+v truncated=%v coverage=%+v", perPage, got.Cost, got.Truncated, got.Coverage)
+		}
+	}
+}
+
+// When a history read fails, later candidates on the page are not read but
+// keep the matches their own record proves, marked incomplete.
+func TestPRHistoryFailureKeepsLaterRecordMatches(t *testing.T) {
+	f := mixedMatchFixture(t, 2, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/issues/2/events") {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		t.Errorf("unexpected request after a failed history read: %s", r.URL.Path)
+		prJSON(t, w, []any{})
+	})
+	c, err := New("", f.server.URL+"/", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := config.Default().ResolvePRs(config.PRRequest{Scope: "repos", Repos: []string{"acme/api"}}, prClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.CollectPRs(context.Background(), q)
+	if err == nil {
+		t.Fatal("want the history failure surfaced")
+	}
+	if got.Count != 1 || got.PRs[0].PR.Number != 1 || got.PRs[0].MatchesComplete || !got.Truncated {
+		t.Fatalf("kept %+v truncated=%v, want #1 with incomplete matches", got.PRs, got.Truncated)
+	}
+}
+
 // Update-order ties fall back to creation time and then identity, and a record
 // without an update time sorts last, so the order is total and deterministic.
 func TestSortPRPageByUpdateIsTotal(t *testing.T) {

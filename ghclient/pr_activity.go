@@ -349,11 +349,13 @@ func (s *prSession) activityPage(ctx context.Context, q model.PRQuery, page []mo
 		}
 		s.missingMetadata(p)
 		candidates = append(candidates, p)
-		matches := selectedPRMatches(recordPRMatches(p), q)
-		if match && len(matches) > 0 {
-			s.admitActivity(q, entries, model.PRActivityEntry{PR: p, Matches: matches, MatchesComplete: !prHistoryNeeded(p, q)})
-		}
 	}
+	// Candidates are admitted in page order, the discovery order, whether their
+	// match comes from the record or from lifecycle history, so the max_prs cap
+	// keeps the same records whatever the page size. Once a history read fails
+	// no further reads are issued, but later candidates still keep the matches
+	// their own record proves, marked incomplete.
+	var stopped error
 	for _, p := range candidates {
 		id := prIdentity(p)
 		_, retained := entries[id]
@@ -365,6 +367,12 @@ func (s *prSession) activityPage(ctx context.Context, q model.PRQuery, page []mo
 		complete := true
 		var err error
 		if prHistoryNeeded(p, q) {
+			if stopped != nil {
+				if match, _ := prFilter(p, q); match && len(matches) > 0 {
+					s.admitActivity(q, entries, model.PRActivityEntry{PR: p, Matches: matches, MatchesComplete: false})
+				}
+				continue
+			}
 			p, matches, complete, err = s.history(ctx, p, q)
 		}
 		match, known := prFilter(p, q)
@@ -386,10 +394,10 @@ func (s *prSession) activityPage(ctx context.Context, q model.PRQuery, page []mo
 			delete(entries, id)
 		}
 		if err != nil {
-			return err
+			stopped = err
 		}
 	}
-	return nil
+	return stopped
 }
 func (s *prSession) admitActivity(q model.PRQuery, entries map[string]model.PRActivityEntry, entry model.PRActivityEntry) {
 	id := prIdentity(entry.PR)
