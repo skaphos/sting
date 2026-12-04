@@ -243,6 +243,8 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 	// exact fit: if the helpers return more than MaxCommits, evidence was dropped
 	// (Truncated); returning exactly MaxCommits means nothing was dropped and
 	// Truncated must stay false. The final clip below trims the extra probe commit.
+	// Search scope is exempt: its response carries a total count, so it learns
+	// about truncation without spending a scarce search request on the probe.
 	eq := q
 	if eq.MaxCommits > 0 {
 		eq.MaxCommits = q.MaxCommits + 1
@@ -254,10 +256,11 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 		disclosures []model.Disclosure
 		dormant     int
 		err         error
+		searchMore  bool
 	)
 	switch q.Scope {
 	case model.ScopeSearch:
-		commits, disclosures, err = c.searchByAuthor(ctx, eq)
+		commits, disclosures, searchMore, err = c.searchByAuthor(ctx, q)
 	case model.ScopeRepos:
 		commits, err = c.listRepos(ctx, eq)
 	case model.ScopeOrg:
@@ -266,7 +269,7 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 		return model.Result{}, fmt.Errorf("unsupported scope %q", q.Scope)
 	}
 
-	truncated := len(disclosures) > 0
+	truncated := len(disclosures) > 0 || searchMore
 	if q.MaxCommits > 0 && len(commits) > q.MaxCommits {
 		commits = commits[:q.MaxCommits]
 		truncated = true
@@ -354,8 +357,11 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 	return res, enrichErr
 }
 
-// searchByAuthor uses GitHub's global commit search index.
-func (c *Client) searchByAuthor(ctx context.Context, q model.Query) ([]model.Commit, []model.Disclosure, error) {
+// searchByAuthor uses GitHub's global commit search index. q.MaxCommits is the
+// real cap, not a probe-inclusive one: the returned bool reports whether
+// matching commits beyond the cap exist, decided from the response's total
+// count so an exact fit never costs a second search request.
+func (c *Client) searchByAuthor(ctx context.Context, q model.Query) ([]model.Commit, []model.Disclosure, bool, error) {
 	const searchResultCap = 1000
 	limit := searchResultCap
 	if q.MaxCommits > 0 {
@@ -369,17 +375,17 @@ func (c *Client) searchByAuthor(ctx context.Context, q model.Query) ([]model.Com
 	}
 	var out []model.Commit
 	var disclosures []model.Disclosure
-	incomplete, capped := false, false
+	incomplete, capped, more := false, false, false
 	for page := 1; ; page++ {
 		if page > maxPages {
-			return out, disclosures, fmt.Errorf("search commits: exceeded max pages (%d)", maxPages)
+			return out, disclosures, false, fmt.Errorf("search commits: exceeded max pages (%d)", maxPages)
 		}
 		res, resp, err := c.gh.Search.Commits(ctx, query, opts)
 		if err != nil {
 			// Return the pages already gathered: a stop partway through
 			// discovery still produced real evidence, and discarding it is the
 			// blindness Constitution VI forbids.
-			return out, disclosures, apiError("search commits", err)
+			return out, disclosures, false, apiError("search commits", err)
 		}
 		// Every page can report a timeout independently, including an empty
 		// page. Keep returned commits and continue, but never claim completeness.
@@ -400,13 +406,20 @@ func (c *Client) searchByAuthor(ctx context.Context, q model.Query) ([]model.Com
 				NextAction: "Split the window or use repos/org scope to gather the remaining evidence.",
 			})
 		}
-		for _, cr := range res.Commits {
+		discarded := false
+		for i, cr := range res.Commits {
 			out = append(out, fromSearchResult(cr))
 			if len(out) >= limit {
+				// Items left on this page are matches beyond the cap, even
+				// when no total count or next link says so.
+				discarded = i < len(res.Commits)-1
 				break
 			}
 		}
 		if len(out) >= limit {
+			// The cap is reached. Anything beyond it is known from items cut
+			// from this page, the total count, or a next page, not by fetching.
+			more = discarded || res.GetTotal() > len(out) || (resp != nil && resp.NextPage > 0)
 			break
 		}
 		if resp == nil || resp.NextPage == 0 || nextBeyondCap {
@@ -414,7 +427,7 @@ func (c *Client) searchByAuthor(ctx context.Context, q model.Query) ([]model.Com
 		}
 		opts.Page = resp.NextPage
 	}
-	return out, disclosures, nil
+	return out, disclosures, more, nil
 }
 
 func queryDateBasis(q model.Query) string {

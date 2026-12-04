@@ -47,8 +47,9 @@ type Transport struct {
 	// mu guards the rate-limit observation, which is a small struct rather
 	// than independent atomics so a reader never sees a limit from one
 	// response paired with a reset time from another.
-	mu   sync.Mutex
-	rate rateObservation
+	mu     sync.Mutex
+	rate   rateObservation // the core resource, or any response without a resource header
+	search rateObservation // the search resource, which has its own much smaller quota
 }
 
 type rateObservation struct {
@@ -127,6 +128,13 @@ func (t *Transport) meteredRoundTrip(req *http.Request) (*http.Response, error) 
 // malformed values leave the previous observation intact: a response without
 // rate headers (an enterprise proxy, a cached 304) must not erase what an
 // earlier response reported.
+//
+// GitHub meters separate resources (core, search, ...) with independent quotas,
+// named by X-RateLimit-Resource. Each response updates only its own resource's
+// observation, so interleaved search and core calls cannot overwrite each
+// other's limit. A response without the header (GitLab, older GHES) is recorded
+// as the primary observation, as before. Resources other than core and search
+// are not reported and are ignored.
 func (t *Transport) observeRate(h http.Header) {
 	if h == nil {
 		return
@@ -140,16 +148,25 @@ func (t *Transport) observeRate(h http.Header) {
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	var obs *rateObservation
+	switch h.Get("X-RateLimit-Resource") {
+	case "", "core":
+		obs = &t.rate
+	case "search":
+		obs = &t.search
+	default:
+		return
+	}
 	if haveLimit {
-		t.rate.limit = limit
+		obs.limit = limit
 	}
 	if haveRemaining {
-		t.rate.remaining = remaining
+		obs.remaining = remaining
 	}
 	if haveReset {
-		t.rate.resetsAt = time.Unix(int64(reset), 0).UTC()
+		obs.resetsAt = time.Unix(int64(reset), 0).UTC()
 	}
-	t.rate.seen = true
+	obs.seen = true
 }
 
 func parseIntHeader(h http.Header, key string) (int, bool) {
@@ -191,7 +208,8 @@ func (t *Transport) Remaining() int {
 	return int(remaining)
 }
 
-// QuotaSeen reports whether any response carried rate-limit headers.
+// QuotaSeen reports whether any response for the primary (core) resource
+// carried rate-limit headers.
 func (t *Transport) QuotaSeen() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -203,14 +221,22 @@ func (t *Transport) QuotaSeen() bool {
 // early must still report what it spent.
 func (t *Transport) Report() model.CostReport {
 	t.mu.Lock()
-	rate := t.rate
+	rate, search := t.rate, t.search
 	t.mu.Unlock()
 
-	return model.CostReport{
+	rep := model.CostReport{
 		Consumed:       t.Consumed(),
 		Ceiling:        t.ceiling,
 		QuotaRemaining: rate.remaining,
 		QuotaLimit:     rate.limit,
 		QuotaResetsAt:  rate.resetsAt,
 	}
+	// Search fields are set only once a search response was observed, so an
+	// unseen quota stays distinguishable from an observed zero.
+	if search.seen {
+		rep.SearchQuotaRemaining = &search.remaining
+		rep.SearchQuotaLimit = &search.limit
+		rep.SearchQuotaResetsAt = &search.resetsAt
+	}
+	return rep
 }

@@ -59,9 +59,12 @@ func (s *prSession) do(category string, call func() error) error {
 func (s *prSession) cost() model.PRCostReport {
 	out := s.counts
 	out.Consumed = s.client.budget.Consumed()
+	r := s.client.Cost()
 	if s.client.budget.QuotaSeen() {
-		r := s.client.Cost()
 		out.Quota = &model.PRQuota{Limit: r.QuotaLimit, Remaining: r.QuotaRemaining, Reset: r.QuotaResetsAt}
+	}
+	if r.SearchQuotaLimit != nil && r.SearchQuotaRemaining != nil && r.SearchQuotaResetsAt != nil {
+		out.SearchQuota = &model.PRQuota{Limit: *r.SearchQuotaLimit, Remaining: *r.SearchQuotaRemaining, Reset: *r.SearchQuotaResetsAt}
 	}
 	return out
 }
@@ -75,7 +78,7 @@ func (s *prSession) note(kind, reason, repo string, number int) {
 func prNextAction(kind string) string {
 	switch kind {
 	case "request-budget":
-		return "Raise max_requests or narrow the targets, then re-run."
+		return "Raise max_requests (--max-requests on the CLI), narrow the targets (for windowed PR activity, also the window), or, for windowed PR activity by one author, use search scope with an org, then re-run."
 	case "result-limit":
 		return "Raise max_prs or narrow the targets to collect the remaining PRs."
 	case "search-capped":

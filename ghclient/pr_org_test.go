@@ -3,6 +3,7 @@ package ghclient
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -65,6 +66,51 @@ func TestPROrgActivitySearchesOrg(t *testing.T) {
 		if d.Kind == "visibility" && !strings.Contains(d.Reason, "search index") {
 			t.Errorf("visibility note does not name search discovery: %q", d.Reason)
 		}
+	}
+}
+
+// A search-only PR query observes only the search resource, so its cost report
+// must carry the search quota (including an observed zero) and no core quota.
+func TestPRSearchOnlyCostReportsSearchQuota(t *testing.T) {
+	f := newPRFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Resource", "search")
+		w.Header().Set("X-RateLimit-Limit", "30")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", "1787000000")
+		prJSON(t, w, map[string]any{"total_count": 0, "items": []any{}})
+	})
+	c, e := New("", f.server.URL+"/", 100)
+	if e != nil {
+		t.Fatal(e)
+	}
+	q, e := config.Default().ResolvePRs(config.PRRequest{Scope: "org", Org: "acme", TimeBasis: "created"}, prClock)
+	if e != nil {
+		t.Fatal(e)
+	}
+	got, e := c.CollectPRs(context.Background(), q)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got.Cost.Quota != nil {
+		t.Errorf("core quota = %+v, want nil for a search-only query", got.Cost.Quota)
+	}
+	sq := got.Cost.SearchQuota
+	if sq == nil || sq.Limit != 30 || sq.Remaining != 0 {
+		t.Fatalf("search quota = %+v, want observed 0/30", sq)
+	}
+	b, err := json.Marshal(got.Cost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["search_quota"]; !ok {
+		t.Errorf("cost JSON lacks search_quota: %s", b)
+	}
+	if _, ok := m["quota"]; ok {
+		t.Errorf("cost JSON has core quota for a search-only query: %s", b)
 	}
 }
 
