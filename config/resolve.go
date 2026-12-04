@@ -190,11 +190,10 @@ func validateGitHubIdentifiers(author, org string, repos []string) error {
 		return fmt.Errorf("invalid github org %q: must match [A-Za-z0-9-]", org)
 	}
 	for _, repo := range repos {
-		r := strings.TrimSpace(repo)
-		if r == "" {
-			continue
-		}
-		if !validGitHubRepo(r) {
+		// Empty and whitespace-only entries fail validGitHubRepo, so they are
+		// rejected here instead of later by the client after earlier repos
+		// were already fetched.
+		if !validGitHubRepo(strings.TrimSpace(repo)) {
 			return fmt.Errorf("invalid github repo %q: must be owner/name with no spaces or qualifier characters", repo)
 		}
 	}

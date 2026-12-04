@@ -49,11 +49,10 @@ func validateGitLabIdentifiers(org string, repos []string) error {
 		}
 	}
 	for _, repo := range repos {
-		r := strings.TrimSpace(repo)
-		if r == "" {
-			continue
-		}
-		if err := validateGitLabPath("repos", r); err != nil {
+		// Empty and whitespace-only entries are rejected here (the empty
+		// segment rule) rather than later by the client, which could already
+		// have fetched earlier repositories.
+		if err := validateGitLabPath("repos", strings.TrimSpace(repo)); err != nil {
 			return err
 		}
 	}
