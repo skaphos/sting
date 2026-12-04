@@ -19,7 +19,10 @@ func TestPRHistoricalSearch(t *testing.T) {
 	f := newPRFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/search/issues" {
 			query := r.URL.Query().Get("q")
-			if !strings.Contains(query, "created:<=") || strings.Contains(query, "updated:") || strings.Contains(query, "is:open") {
+			// The lower updated bound (window start less the one-day margin)
+			// keeps cost proportional to recently touched PRs; an upper
+			// updated bound would lose PRs changed after the window (FR-023).
+			if !strings.Contains(query, "created:<=2026-08-26") || !strings.Contains(query, " updated:>=2026-08-17") || strings.Contains(query, "..") || strings.Contains(query, "is:open") {
 				t.Errorf("historical candidate query: %s", query)
 			}
 			p := prPayload(1)

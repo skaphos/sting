@@ -596,10 +596,14 @@ request costs, and separate discovery/evidence completeness. Defaults are 100 PR
 500 requests; explicit zero disables the selected cap. Lifecycle history uses extra
 budgeted requests per candidate whose record could still hold an in-window action; a PR last
 updated before the window is skipped without a request, because opening, merging, closing, and
-reopening each advance that timestamp. Runs that skip records this way say so, and how many,
-in a `history-bounded` disclosure. A PR closed or merged before the window start is also
-skipped without a request under every time basis except `updated`, and under `--time-basis
-merged` a PR known to be open or closed without merging needs no history. Optional PR details, diffs, and checks are not fetched.
+reopening each advance that timestamp. Discovery uses the same bound: search adds an
+`updated:>=` qualifier (window start less one day) and repository listings page by most recent
+update, stopping at the first record last updated before the window, so cost tracks PRs touched
+since the window start rather than the whole history. Runs that skip records this way say so,
+and how many history reads were skipped, in a `history-bounded` disclosure. A PR closed or
+merged before the window start is also skipped without a request under every time basis except
+`updated`, and under `--time-basis merged` a PR known to be open or closed without merging
+needs no history. Optional PR details, diffs, and checks are not fetched.
 Every disclosure carries a `next_action` when a safe one exists, and unavailable optional
 metadata is summarized once per field set, with per-record detail in each `missing_fields`.
 Unrestricted search is public-only and subject to GitHub search coverage limits. Use
