@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -226,6 +227,145 @@ func TestNewReadsToolTimeout(t *testing.T) {
 	cfg.MCPToolTimeout = "0"
 	if _, err := New(cfg); err != nil {
 		t.Fatalf("New rejected a disabled deadline: %v", err)
+	}
+}
+
+// blockingProgress replaces the progress sink with one that blocks every
+// notification until release is closed, ignoring its context the way a write
+// to a stalled stdio pipe does. entered is closed by the first notification.
+func blockingProgress(t *testing.T) (entered, release chan struct{}) {
+	t.Helper()
+	origInterval, origNotify := progressInterval, notifyProgress
+	t.Cleanup(func() { progressInterval, notifyProgress = origInterval, origNotify })
+	progressInterval = time.Millisecond
+	entered, release = make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	notifyProgress = func(context.Context, *mcp.CallToolRequest, *mcp.ProgressNotificationParams) error {
+		once.Do(func() { close(entered) })
+		<-release
+		return nil
+	}
+	return entered, release
+}
+
+func progressCall(token string) *mcp.CallToolRequest {
+	params := &mcp.CallToolParamsRaw{Name: "get_commits"}
+	params.SetProgressToken(token)
+	return &mcp.CallToolRequest{Session: &mcp.ServerSession{}, Params: params}
+}
+
+// TestGetCommitsDeadlineNotHeldByBlockedProgress: once the deadline expires the
+// partial result must come back promptly even while a progress notification
+// is stuck, rather than wait for the client to give up and cancel.
+func TestGetCommitsDeadlineNotHeldByBlockedProgress(t *testing.T) {
+	entered, release := blockingProgress(t)
+	defer close(release)
+	stubCommits(t, func(ctx context.Context) (model.Result, error) {
+		// Make sure the heartbeat is blocked before the deadline fires.
+		<-entered
+		return partialCommits(ctx)
+	})
+	h := &handler{cfg: config.Default(), deadline: 30 * time.Millisecond}
+
+	type ret struct {
+		res *mcp.CallToolResult
+		out model.Result
+		err error
+	}
+	got := make(chan ret, 1)
+	go func() {
+		res, out, err := h.getCommits(context.Background(), progressCall("tok"), GetCommitsInput{Author: "octocat"})
+		got <- ret{res, out, err}
+	}()
+	var r ret
+	select {
+	case r = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a blocked progress notification held back the deadline-bounded result")
+	}
+	if r.err != nil || r.res.IsError {
+		t.Fatalf("err=%v text=%s", r.err, firstText(r.res))
+	}
+	if r.out.Count != 1 || !hasDisclosure(r.out.Disclosures, model.DisclosureDeadlineBounded) {
+		t.Fatalf("partial evidence or deadline disclosure lost: %+v", r.out)
+	}
+}
+
+// TestHeartbeatExitsOnceBlockedNotificationReturns: stopping the heartbeat does
+// not wait on a stuck notification, but the goroutine must not outlive it.
+func TestHeartbeatExitsOnceBlockedNotificationReturns(t *testing.T) {
+	entered, release := blockingProgress(t)
+	h := &handler{}
+	stop, exited := h.startProgress(context.Background(), progressCall("tok"))
+	<-entered
+
+	stopped := make(chan struct{})
+	go func() { stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop waited on a blocked progress notification")
+	}
+	select {
+	case <-exited:
+		t.Fatal("heartbeat exited while its notification was still blocked")
+	default:
+	}
+	close(release)
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("heartbeat goroutine leaked after its notification returned")
+	}
+}
+
+// TestHeartbeatCancelsNotificationAtDeadline: a transport that honours its
+// context sees the in-flight notification cancelled when collection ends.
+func TestHeartbeatCancelsNotificationAtDeadline(t *testing.T) {
+	origInterval, origNotify := progressInterval, notifyProgress
+	t.Cleanup(func() { progressInterval, notifyProgress = origInterval, origNotify })
+	progressInterval = time.Millisecond
+	entered := make(chan struct{})
+	var once sync.Once
+	notifyProgress = func(ctx context.Context, _ *mcp.CallToolRequest, _ *mcp.ProgressNotificationParams) error {
+		once.Do(func() { close(entered) })
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	stubCommits(t, func(ctx context.Context) (model.Result, error) {
+		<-entered
+		return partialCommits(ctx)
+	})
+	h := &handler{cfg: config.Default(), deadline: 30 * time.Millisecond}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, out, err := h.getCommits(context.Background(), progressCall("tok"), GetCommitsInput{Author: "octocat"})
+		if err != nil || !hasDisclosure(out.Disclosures, model.DisclosureDeadlineBounded) {
+			t.Errorf("err=%v out=%+v", err, out)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the deadline did not cancel the in-flight progress notification")
+	}
+}
+
+func TestStartProgressWithoutTokenIsInert(t *testing.T) {
+	h := &handler{}
+	for _, req := range []*mcp.CallToolRequest{
+		nil,
+		{Session: &mcp.ServerSession{}, Params: &mcp.CallToolParamsRaw{Name: "get_commits"}},
+	} {
+		stop, exited := h.startProgress(context.Background(), req)
+		stop()
+		select {
+		case <-exited:
+		default:
+			t.Errorf("no heartbeat should start for %+v", req)
+		}
 	}
 }
 
