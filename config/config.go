@@ -72,6 +72,33 @@ type Config struct {
 	// remaining quota, so the same request cannot produce different results
 	// depending on unrelated prior activity.
 	MaxRequests int `mapstructure:"max_requests"`
+	// MCPToolTimeout is the soft deadline on one MCP tool call, as a Go
+	// duration ("2m", "90s"; "0" disables it). When it expires, collection
+	// stops and the call returns the evidence gathered so far with a
+	// deadline-bounded disclosure, instead of running past the client's own
+	// tool timeout and losing everything. The CLI does not use it.
+	MCPToolTimeout string `mapstructure:"mcp_tool_timeout"`
+}
+
+// DefaultMCPToolTimeout matches the CLI's per-query timeout, so an MCP call and
+// the equivalent CLI query are bounded alike.
+const DefaultMCPToolTimeout = 2 * time.Minute
+
+// MCPToolDeadline parses MCPToolTimeout. Empty means the default; zero
+// disables the deadline.
+func (cfg Config) MCPToolDeadline() (time.Duration, error) {
+	s := strings.TrimSpace(cfg.MCPToolTimeout)
+	if s == "" {
+		return DefaultMCPToolTimeout, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid mcp_tool_timeout %q: want a Go duration such as 2m or 90s, or 0 to disable", cfg.MCPToolTimeout)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("mcp_tool_timeout must be >= 0, got %q", cfg.MCPToolTimeout)
+	}
+	return d, nil
 }
 
 // Default returns the built-in configuration as a Config value. This is the
@@ -96,6 +123,7 @@ func Default() Config {
 		IncludeDiffs:    false,
 		MaxDiffBytes:    model.DefaultMaxDiffBytes,
 		MaxRequests:     model.DefaultMaxRequests,
+		MCPToolTimeout:  DefaultMCPToolTimeout.String(),
 	}
 }
 
@@ -106,25 +134,26 @@ func Default() Config {
 func Defaults() map[string]any {
 	d := Default()
 	return map[string]any{
-		"provider":        string(d.DefaultProvider),
-		"token":           d.Token,
-		"base_url":        d.BaseURL,
-		"gitlab_token":    d.GitLabToken,
-		"gitlab_base_url": d.GitLabBaseURL,
-		"default_scope":   string(d.DefaultScope),
-		"default_window":  d.DefaultWindow,
-		"default_repos":   d.DefaultRepos,
-		"default_org":     d.DefaultOrg,
-		"default_format":  d.DefaultFormat,
-		"per_page":        d.PerPage,
-		"max_commits":     d.MaxCommits,
-		"max_prs":         d.MaxPRs,
-		"include_stats":   d.IncludeStats,
-		"include_files":   d.IncludeFiles,
-		"include_diffs":   d.IncludeDiffs,
-		"max_diff_bytes":  d.MaxDiffBytes,
-		"include_prs":     d.IncludePullRequests,
-		"max_requests":    d.MaxRequests,
+		"provider":         string(d.DefaultProvider),
+		"token":            d.Token,
+		"base_url":         d.BaseURL,
+		"gitlab_token":     d.GitLabToken,
+		"gitlab_base_url":  d.GitLabBaseURL,
+		"default_scope":    string(d.DefaultScope),
+		"default_window":   d.DefaultWindow,
+		"default_repos":    d.DefaultRepos,
+		"default_org":      d.DefaultOrg,
+		"default_format":   d.DefaultFormat,
+		"per_page":         d.PerPage,
+		"max_commits":      d.MaxCommits,
+		"max_prs":          d.MaxPRs,
+		"include_stats":    d.IncludeStats,
+		"include_files":    d.IncludeFiles,
+		"include_diffs":    d.IncludeDiffs,
+		"max_diff_bytes":   d.MaxDiffBytes,
+		"include_prs":      d.IncludePullRequests,
+		"max_requests":     d.MaxRequests,
+		"mcp_tool_timeout": d.MCPToolTimeout,
 	}
 }
 

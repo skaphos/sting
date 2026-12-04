@@ -52,6 +52,13 @@ include_prs: false           # discover open-PR branch commits (GitHub, scope=re
 # unrelated prior activity.
 max_requests: 500
 
+# Soft deadline on a single MCP tool call (STING_MCP_TOOL_TIMEOUT; Go duration,
+# 0 disables). When it expires, collection stops and the call returns what was
+# gathered plus a deadline-bounded disclosure, rather than running past the
+# client's own tool timeout and losing everything. Set it below your MCP
+# client's tool timeout. The CLI has its own fixed 2m bound and ignores this.
+mcp_tool_timeout: 2m
+
 # PR activity/inbox result cap (STING_MAX_PRS / --max-prs; 0 disables).
 max_prs: 100
 

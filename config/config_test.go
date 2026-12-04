@@ -124,3 +124,34 @@ func TestValidateMaxCommits(t *testing.T) {
 		t.Fatal("Validate: want error for negative max commits")
 	}
 }
+
+func TestMCPToolDeadline(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    time.Duration
+		wantErr bool
+	}{
+		{in: "", want: DefaultMCPToolTimeout},
+		{in: Default().MCPToolTimeout, want: DefaultMCPToolTimeout},
+		{in: " 90s ", want: 90 * time.Second},
+		{in: "0", want: 0},
+		{in: "-1s", wantErr: true},
+		{in: "soon", wantErr: true},
+	}
+	for _, tt := range tests {
+		got, err := Config{MCPToolTimeout: tt.in}.MCPToolDeadline()
+		if (err != nil) != tt.wantErr {
+			t.Errorf("MCPToolDeadline(%q) err = %v, wantErr %v", tt.in, err, tt.wantErr)
+			continue
+		}
+		if err != nil && !strings.Contains(err.Error(), "mcp_tool_timeout") {
+			t.Errorf("MCPToolDeadline(%q) error does not name the key: %v", tt.in, err)
+		}
+		if got != tt.want {
+			t.Errorf("MCPToolDeadline(%q) = %s, want %s", tt.in, got, tt.want)
+		}
+	}
+	if Defaults()["mcp_tool_timeout"] != Default().MCPToolTimeout {
+		t.Error("Defaults() does not carry mcp_tool_timeout")
+	}
+}

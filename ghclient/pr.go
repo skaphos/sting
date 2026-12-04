@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/go-github/v93/github"
 	"github.com/skaphos/sting/internal/apibudget"
+	"github.com/skaphos/sting/internal/httpcap"
 	"github.com/skaphos/sting/model"
 )
 
@@ -160,14 +161,29 @@ type prFailure struct {
 
 func (e *prFailure) Error() string { return e.op + ": " + prErrorReason(e.cause) }
 func (e *prFailure) Unwrap() error { return e.cause }
+
+// prTimedOut is the sanitized reason for a context deadline expiring.
+const prTimedOut = "query timed out"
+
+// IsTimeoutProviderError reports whether d is a provider-error disclosure the
+// PR collectors recorded only because the query's context deadline expired.
+// A caller that imposed that deadline itself can replace these with its own
+// disclosure: they are not provider failures, and their next action (check
+// access and credentials) would mislead.
+func IsTimeoutProviderError(d model.PRDisclosure) bool {
+	return d.Kind == "provider-error" && strings.HasSuffix(d.Reason, ": "+prTimedOut)
+}
+
 func prErrorReason(err error) string {
 	switch {
 	case errors.Is(err, context.Canceled):
 		return "query canceled"
 	case errors.Is(err, context.DeadlineExceeded):
-		return "query timed out"
+		return prTimedOut
 	case errors.Is(err, apibudget.ErrBudgetExceeded):
 		return "request budget reached"
+	case errors.Is(err, httpcap.ErrResponseTooLarge):
+		return fmt.Sprintf("provider response exceeded the %d-byte response size cap", maxResponseBytes)
 	}
 	var rl *github.RateLimitError
 	var ab *github.AbuseRateLimitError

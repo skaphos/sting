@@ -398,6 +398,15 @@ provider fails after gathering has begun, sting emits the partial evidence and
 still reports the provider error; it does not replace gathered commits with an
 empty result.
 
+Over MCP, each tool call also has a soft deadline (`mcp_tool_timeout`, default
+`2m`, `0` disables). When it expires, gathering stops and the call returns the
+evidence collected so far with a `deadline-bounded` disclosure instead of
+running past the client's own tool timeout. Set it below your MCP client's tool
+timeout. Calls that supply a progress token receive periodic progress
+notifications (elapsed time against the deadline). Every provider response body
+is also capped at 32 MiB; an oversized response stops gathering with an error
+naming the cap, keeping the evidence already collected.
+
 ## Repository activity (`sting activity`)
 
 `sting query` answers "what did *this person* do". `sting activity` answers
@@ -715,6 +724,7 @@ only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`), for local testing.
 | `max_diff_bytes`   | `STING_MAX_DIFF_BYTES`  | (`--max-diff-bytes`) | `60000`    | per-commit patch byte cap                |
 | `max_requests`     | `STING_MAX_REQUESTS`    | (`--max-requests`)   | `500`      | provider request cap (0 = unlimited)     |
 | `include_prs`      | `STING_INCLUDE_PRS`     | (`--prs`)            | `false`    | discover open-PR branch commits (GitHub) |
+| `mcp_tool_timeout` | `STING_MCP_TOOL_TIMEOUT` | —                    | `2m`       | soft MCP per-call deadline (0 = none)    |
 | `verbose`          | `STING_VERBOSE`         | `--verbose`          | `false`    | report the credential source on stderr   |
 
 Keys in parentheses are per-query request flags that override the resolved
