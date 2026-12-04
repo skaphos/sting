@@ -4,10 +4,17 @@ package keyring
 
 import (
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/zalando/go-keyring"
+
+	"github.com/skaphos/sting/internal/credtest"
 )
+
+// TestMain installs the mock keyring before any test runs, so a test that
+// forgets MockInit can never reach the real system keyring.
+func TestMain(m *testing.M) { os.Exit(credtest.Main(m)) }
 
 // MockInit initializes the underlying keyring with an in-memory mock.
 // Test-only: lives in _test.go so the mock never ships in production binaries.

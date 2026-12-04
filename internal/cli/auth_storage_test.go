@@ -9,28 +9,25 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	zkeyring "github.com/zalando/go-keyring"
 
 	"github.com/skaphos/sting/internal/credentials"
+	"github.com/skaphos/sting/internal/credtest"
 	"github.com/skaphos/sting/internal/keyring"
 )
 
-// TestMain swaps the system keyring for go-keyring's in-memory mock for the
-// whole package, so no test (auth, logout, init, ...) can ever read or delete
-// a developer's real stored credential.
-func TestMain(m *testing.M) {
-	zkeyring.MockInit()
-	os.Exit(m.Run())
-}
+// TestMain confines the whole package to a throwaway home/config directory and
+// go-keyring's in-memory mock, so no test (auth, logout, init, ...) can ever
+// read or delete a developer's real stored credential.
+func TestMain(m *testing.M) { os.Exit(credtest.Main(m)) }
 
-// freshKeyring isolates HOME/USERPROFILE and resets the mock keyring, so each
-// test starts with neither a hosts.yml nor any keyring secret.
+// freshKeyring isolates the home and config directories and resets the mock
+// keyring (isolateHome does both), so each test starts with neither a
+// hosts.yml nor any keyring secret.
 func freshKeyring(t *testing.T) string {
 	t.Helper()
-	home := isolateHome(t)
-	zkeyring.MockInit()
-	t.Cleanup(zkeyring.MockInit)
-	return home
+	return isolateHome(t)
 }
 
 func hostsYAML(t *testing.T, home string) string {
@@ -122,6 +119,49 @@ func TestSaveCredential_KeyringTimeoutIsIndeterminate(t *testing.T) {
 	}
 	if strings.Contains(hostsYAML(t, home), "gho-timeout-check") {
 		t.Error("token was written to plaintext hosts.yml without --insecure-storage")
+	}
+}
+
+// The init wizards must surface a failed login (here: the keyring is
+// unavailable, so the token was not saved) instead of printing "All set!".
+func TestInitWizard_SurfacesAuthFailure(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider credentials.Provider
+		target   *func(*cobra.Command, []string) error
+		run      func(*cobra.Command, []string) error
+	}{
+		{"github", credentials.ProviderGitHub, &wizardAuthGitHub, runInitGitHub},
+		{"gitlab", credentials.ProviderGitLab, &wizardAuthGitLab, runInitGitLab},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			freshKeyring(t)
+			zkeyring.MockInitWithError(errors.New("no secret service"))
+			origAuth, origYes := *tc.target, initYes
+			t.Cleanup(func() { *tc.target, initYes = origAuth, origYes })
+			initYes = false
+			// Stand in for the device flow: obtain a token, then save it as the
+			// real command does.
+			*tc.target = func(cmd *cobra.Command, _ []string) error {
+				tok := credentials.Token{Type: credentials.TokenTypeOAuth, AccessToken: "wizard-token-check"}
+				_, err := saveCredential(cmd, tc.provider, "example.test", tok, false)
+				return err
+			}
+
+			cmd, out, _ := newCmd()
+			cmd.SetIn(strings.NewReader("y\n"))
+			err := tc.run(cmd, nil)
+			if err == nil {
+				t.Fatal("expected init to report the failed login")
+			}
+			if !strings.Contains(err.Error(), "--insecure-storage") || strings.Contains(err.Error(), "wizard-token-check") {
+				t.Errorf("expected the storage hint without the token, got: %v", err)
+			}
+			if strings.Contains(out.String(), "All set!") {
+				t.Errorf("init must not claim success after a failed login, got:\n%s", out.String())
+			}
+		})
 	}
 }
 
