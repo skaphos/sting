@@ -55,9 +55,12 @@ func (s *prSession) do(category string, call func() error) error {
 func (s *prSession) cost() model.PRCostReport {
 	out := s.counts
 	out.Consumed = s.client.budget.Consumed()
+	r := s.client.Cost()
 	if s.client.budget.QuotaSeen() {
-		r := s.client.Cost()
 		out.Quota = &model.PRQuota{Limit: r.QuotaLimit, Remaining: r.QuotaRemaining, Reset: r.QuotaResetsAt}
+	}
+	if r.SearchQuotaLimit != nil && r.SearchQuotaRemaining != nil && r.SearchQuotaResetsAt != nil {
+		out.SearchQuota = &model.PRQuota{Limit: *r.SearchQuotaLimit, Remaining: *r.SearchQuotaRemaining, Reset: *r.SearchQuotaResetsAt}
 	}
 	return out
 }
