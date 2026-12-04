@@ -22,21 +22,53 @@ type prInboxStream struct {
 	done, lossy      bool
 }
 
+// inboxCandidate accumulates the facts learned about one PR. Facts only ever
+// accumulate, and the outcome is derived from the whole set (outcome), so the
+// order in which search pages and record reads arrive does not change it.
+//
+// Facts from search hits (each stream's qualifier, plus the hit's payload):
+//   - search: relationships proven by search (author:, assignee:, and the direct
+//     user-review-requested:@me stream; payload author/assignees add to it).
+//   - broad: a broad review-requested: hit, which also matches team requests,
+//     so it is only a candidate until the PR record is read.
+//   - searchUnselected: a hit showed the PR closed or outside the draft filter.
+//
+// Facts from the PR record (read at most once, only for broad candidates):
+//   - excluded: the record shows the PR closed or outside the draft filter.
+//   - record: the record otherwise, with author, assignees and requested
+//     reviewers each either present (authoritative) or omitted (unknown).
+//   - a private base repository in a public-only inbox excludes the repository.
+//
+// Outcome, per PR:
+//   - Excluded entirely, final, and blocking all later evidence: a private
+//     repository (public-only), a record showing it unselected, or (with no
+//     record) a search hit showing it unselected.
+//   - Otherwise each relationship is decided separately. A field the record
+//     carries decides it, and contradicting search proof is disclosed as
+//     provider-changed. A field the record omits falls back to search proof.
+//     A broad review hit with no record, or whose record omits requested
+//     reviewers, is kept as an unconfirmed review request and disclosed.
+//   - A disproved relationship (say, a team-only review request) removes only
+//     that relationship: later author/assignee proof for a field the record
+//     omitted still admits the PR. No relationships left means not personal.
+//
+// The PR ceiling is the one order-dependent rule: a hit that would add a new
+// PR to a full inbox is refused and disclosed as result-limit.
+type inboxCandidate struct {
+	pr                      model.PullRequest
+	search                  []model.PRRelationship
+	broad, searchUnselected bool
+	tried, excluded         bool
+	record                  *model.PullRequest
+}
+
 type prInboxCollector struct {
-	s       *prSession
-	q       model.PRInboxQuery
-	entries map[string]model.PRInboxEntry
+	s     *prSession
+	q     model.PRInboxQuery
+	cands map[string]*inboxCandidate
 	// direct is true when the review stream matches direct user requests only.
-	// Otherwise review hits wait in pending until the PR record confirms them.
-	direct    bool
-	pending   map[string]bool
-	confirmed map[string]bool
-	// tried records candidates whose PR record was already requested, so a
-	// confirmation pass never pays twice for the same review hit.
-	tried map[string]bool
-	// settled records candidates whose PR record was read and applied. The
-	// record outranks any later search hit for the same PR.
-	settled    map[string]bool
+	// Otherwise review hits are broad candidates until the PR record confirms them.
+	direct     bool
 	exhaustive map[model.PRRelationship]bool
 }
 
@@ -76,7 +108,7 @@ func (c *Client) CollectPRInbox(ctx context.Context, q model.PRInboxQuery) (mode
 		}
 	}
 	result.Query = q
-	collector := &prInboxCollector{s: s, q: q, entries: map[string]model.PRInboxEntry{}, direct: q.IdentitySource == "authenticated", pending: map[string]bool{}, confirmed: map[string]bool{}, tried: map[string]bool{}, settled: map[string]bool{}, exhaustive: map[model.PRRelationship]bool{}}
+	collector := &prInboxCollector{s: s, q: q, cands: map[string]*inboxCandidate{}, direct: q.IdentitySource == "authenticated", exhaustive: map[model.PRRelationship]bool{}}
 	if err == nil {
 		err = collector.search(ctx)
 		if err == nil {
@@ -113,7 +145,18 @@ func validatePRInbox(q model.PRInboxQuery, perPage int) error {
 	_, err = cfg.ResolvePRInbox(config.PRInboxRequest{Provider: string(q.Provider), Scope: string(q.Scope), User: q.User, Repos: q.Repos, Org: q.Org, Draft: draft, MaxPRs: &q.MaxPRs, MaxRequests: &q.MaxRequests})
 	return err
 }
-func (i *prInboxCollector) full() bool { return i.q.MaxPRs > 0 && len(i.entries) >= i.q.MaxPRs }
+func (i *prInboxCollector) full() bool {
+	if i.q.MaxPRs <= 0 {
+		return false
+	}
+	n := 0
+	for _, c := range i.cands {
+		if i.keptNow(c) {
+			n++
+		}
+	}
+	return n >= i.q.MaxPRs
+}
 func inboxReasons(p model.PullRequest, user string) ([]model.PRRelationship, bool) {
 	reasons := []model.PRRelationship{}
 	if strings.EqualFold(p.Author, user) {
@@ -142,19 +185,70 @@ func (i *prInboxCollector) selected(p model.PullRequest) bool {
 	return (p.State == nil || *p.State == model.PRStateOpen) && (i.q.Draft == model.PRDraftAll || p.Draft == nil || *p.Draft == (i.q.Draft == model.PRDraftOnly))
 }
 
-// hit admits a search candidate. The stream's qualifier proves its relationship;
-// the payload's author and assignees can add the others. A broad review-requested
-// hit (which also matches team requests) is held pending direct confirmation.
-// It reports false when the candidate could not be evaluated, so the caller can
-// stop treating its stream as proof that the relationship is absent elsewhere.
+// outcome derives a candidate's result from its facts (see inboxCandidate).
+// It reports the relationships, whether the review request is unconfirmed,
+// whether the PR is kept, and whether it is excluded entirely.
+func (i *prInboxCollector) outcome(c *inboxCandidate) (reasons []model.PRRelationship, pending, kept, excluded bool) {
+	if c.excluded || (i.s.publicOnly && i.s.privateRepos[strings.ToLower(c.pr.Repo)]) || (c.record == nil && c.searchUnselected) {
+		return nil, false, false, true
+	}
+	r := c.record
+	out := []model.PRRelationship{}
+	if r != nil && r.Author != "" {
+		if strings.EqualFold(r.Author, i.q.User) {
+			out = append(out, model.PRAuthored)
+		}
+	} else if slices.Contains(c.search, model.PRAuthored) {
+		out = append(out, model.PRAuthored)
+	}
+	if r != nil && r.Assignees != nil {
+		if slices.ContainsFunc(r.Assignees, func(v string) bool { return strings.EqualFold(v, i.q.User) }) {
+			out = append(out, model.PRAssigned)
+		}
+	} else if slices.Contains(c.search, model.PRAssigned) {
+		out = append(out, model.PRAssigned)
+	}
+	switch {
+	case r != nil && r.RequestedReviewers != nil:
+		if slices.ContainsFunc(r.RequestedReviewers, func(v string) bool { return strings.EqualFold(v, i.q.User) }) {
+			out = append(out, model.PRReviewRequested)
+		}
+	case slices.Contains(c.search, model.PRReviewRequested):
+		out = append(out, model.PRReviewRequested)
+	case c.broad:
+		out, pending = append(out, model.PRReviewRequested), true
+	}
+	return out, pending, len(out) > 0, false
+}
+
+// contradicted reports whether the PR record disproves a relationship that
+// search proved; only fields the record carries can do so.
+func (i *prInboxCollector) contradicted(c *inboxCandidate) bool {
+	r := c.record
+	if r == nil {
+		return false
+	}
+	if slices.Contains(c.search, model.PRAuthored) && r.Author != "" && !strings.EqualFold(r.Author, i.q.User) {
+		return true
+	}
+	return slices.Contains(c.search, model.PRAssigned) && r.Assignees != nil && !slices.ContainsFunc(r.Assignees, func(v string) bool { return strings.EqualFold(v, i.q.User) })
+}
+
+// hit records a search candidate's facts. The stream's qualifier proves its
+// relationship; the payload's author and assignees can add the others. A broad
+// review-requested hit (which also matches team requests) is a candidate until
+// the PR record is read. It reports false when the candidate could not be
+// evaluated, so the caller can stop treating its stream as proof that the
+// relationship is absent elsewhere.
 func (i *prInboxCollector) hit(p model.PullRequest, role model.PRRelationship) bool {
 	id := prIdentity(p)
-	if i.settled[id] {
-		return i.afterRecord(id, role)
+	c := i.cands[id]
+	if c == nil {
+		c = &inboxCandidate{pr: p}
 	}
 	if !i.selected(p) {
-		delete(i.entries, id)
-		delete(i.pending, id)
+		c.searchUnselected = true
+		i.cands[id] = c
 		return true
 	}
 	if p.State == nil || (i.q.Draft != model.PRDraftAll && p.Draft == nil) {
@@ -162,184 +256,147 @@ func (i *prInboxCollector) hit(p model.PullRequest, role model.PRRelationship) b
 		return false
 	}
 	payload, _ := inboxReasons(p, i.q.User)
-	proven := []model.PRRelationship{role}
-	pending := false
+	// Search payloads carry no requested reviewers; review proof is the stream's.
+	payload = slices.DeleteFunc(payload, func(r model.PRRelationship) bool { return r == model.PRReviewRequested })
+	next := *c
 	if role == model.PRReviewRequested && !i.direct {
-		proven, pending = nil, true
+		next.broad = true
+		next.search = orderedReasons(c.search, payload)
+	} else {
+		next.search = orderedReasons(c.search, payload, []model.PRRelationship{role})
 	}
-	old, exists := i.entries[id]
-	if !exists && i.full() {
+	if !i.keptNow(c) && i.keptNow(&next) && i.full() {
 		i.s.discoveryGap("result-limit", "PR ceiling leaves matching personal work uncollected.", p.Repo)
 		return true
 	}
-	reasons := orderedReasons(old.Reasons, payload, proven)
-	if exists {
-		// Keep the first record; later streams add reasons, not fresher facts.
-		p = old.PR
-	}
-	i.entries[id] = model.PRInboxEntry{PR: p, Reasons: reasons}
-	if pending && !i.tried[id] {
-		i.pending[id] = true
-	}
+	*c = next
+	i.cands[id] = c
 	return true
 }
 
-// afterRecord applies a search hit that arrives after confirmation already read
-// the PR record. A PR the record excluded stays excluded, and the hit adds its
-// relationship only where the record omitted that field; the record's own
-// answer (including on review requests) is not overridden by older search data.
-func (i *prInboxCollector) afterRecord(id string, role model.PRRelationship) bool {
-	entry, ok := i.entries[id]
-	if !ok {
-		return true
-	}
-	if (role == model.PRAuthored && entry.PR.Author == "") || (role == model.PRAssigned && entry.PR.Assignees == nil) {
-		entry.Reasons = orderedReasons(entry.Reasons, []model.PRRelationship{role})
-		i.entries[id] = entry
-	}
-	return true
+func (i *prInboxCollector) keptNow(c *inboxCandidate) bool {
+	_, _, kept, _ := i.outcome(c)
+	return kept
 }
 
-// purgePrivate removes every collected entry from a repository that public-only
-// selection has since learned is private, not just the hit that revealed it.
-func (i *prInboxCollector) purgePrivate() {
-	if !i.s.publicOnly {
-		return
-	}
-	for id, entry := range i.entries {
-		if i.s.privateRepos[strings.ToLower(entry.PR.Repo)] {
-			delete(i.entries, id)
-			delete(i.pending, id)
-			delete(i.confirmed, id)
+// unconfirmed lists, in a stable order, broad review candidates whose PR record
+// has not been requested yet and that are not already excluded.
+func (i *prInboxCollector) unconfirmed() []string {
+	ids := []string{}
+	for id, c := range i.cands {
+		if _, _, _, excluded := i.outcome(c); c.broad && !c.tried && c.record == nil && !excluded {
+			ids = append(ids, id)
 		}
 	}
+	slices.Sort(ids)
+	return ids
 }
 
-// makeRoom confirms pending review candidates once the PR ceiling is reached,
+// makeRoom confirms broad review candidates once the PR ceiling is reached,
 // so an unconfirmed (possibly team-only) hit does not stop discovery by itself.
 func (i *prInboxCollector) makeRoom(ctx context.Context) error {
-	if !i.full() {
+	if !i.full() || len(i.unconfirmed()) == 0 {
 		return nil
 	}
-	for id := range i.pending {
-		if !i.tried[id] {
-			return i.confirm(ctx)
-		}
-	}
-	return nil
+	return i.confirm(ctx)
 }
 func (i *prInboxCollector) changed(p model.PullRequest) {
 	i.s.gap("provider-changed", "The PR record contradicts search evidence; no transactional snapshot is claimed.", p.Repo, p.Number)
 }
 
-// confirm reads each pending review candidate once to separate direct review
-// requests from team-only ones. Cost scales with review hits, not with the open
-// PRs of their repositories. A stop leaves the remaining candidates in place.
+// confirm reads each broad review candidate's PR record once to separate direct
+// review requests from team-only ones. Cost scales with review hits, not with the
+// open PRs of their repositories. A stop leaves the remaining candidates
+// unconfirmed, and finish keeps them.
 func (i *prInboxCollector) confirm(ctx context.Context) error {
-	ids := []string{}
-	for id := range i.pending {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	for _, id := range ids {
-		entry, ok := i.entries[id]
-		if !ok || !i.pending[id] || i.tried[id] {
-			// Purged with a private repository, or already read once.
+	for _, id := range i.unconfirmed() {
+		c := i.cands[id]
+		if _, _, _, excluded := i.outcome(c); excluded {
+			// An earlier read in this pass excluded its repository.
 			continue
 		}
-		i.tried[id] = true
-		owner, name, _ := splitRepo(entry.PR.Repo)
+		c.tried = true
+		owner, name, _ := splitRepo(c.pr.Repo)
 		var raw *github.PullRequest
 		err := i.s.do("discovery", func() error {
 			var e error
-			raw, _, e = i.s.client.gh.PullRequests.Get(ctx, owner, name, entry.PR.Number)
+			raw, _, e = i.s.client.gh.PullRequests.Get(ctx, owner, name, c.pr.Number)
 			return e
 		})
 		if err != nil {
 			if reason, skip := skipRepoReason(err); skip {
-				i.s.gap("reasons-incomplete", "PR record unreadable during review-request confirmation: "+reason+".", entry.PR.Repo, entry.PR.Number)
+				i.s.gap("reasons-incomplete", "PR record unreadable during review-request confirmation: "+reason+".", c.pr.Repo, c.pr.Number)
 				continue
 			}
-			return &prFailure{op: "read PR " + entry.PR.Repo, cause: err}
+			return &prFailure{op: "read PR " + c.pr.Repo, cause: err}
 		}
-		p, ok := fromPR(raw, entry.PR.Repo)
+		p, ok := fromPR(raw, c.pr.Repo)
 		if !ok {
-			i.s.gap("metadata-unavailable", "PR record has an invalid identity.", entry.PR.Repo, entry.PR.Number)
+			i.s.gap("metadata-unavailable", "PR record has an invalid identity.", c.pr.Repo, c.pr.Number)
 			continue
 		}
-		delete(i.pending, id)
-		i.settled[id] = true
 		if i.s.publicOnly && raw.Base != nil && raw.Base.Repo != nil && raw.Base.Repo.GetPrivate() {
+			// The whole repository is excluded, including its earlier hits.
+			i.s.privateRepos[strings.ToLower(c.pr.Repo)] = true
 			i.s.discoveryGap("provider-changed", "Repository is private during confirmation and is excluded by public-only selection.", p.Repo)
-			// The whole repository is excluded: drop its earlier hits too, and let
-			// later searches and confirmations skip it.
-			i.s.privateRepos[strings.ToLower(entry.PR.Repo)] = true
-			i.purgePrivate()
 			continue
 		}
 		// A record that omits state or draft does not contradict the search hit,
 		// which already established both; only an explicit mismatch does.
 		if p.State == nil {
-			p.State = entry.PR.State
+			p.State = c.pr.State
 		}
 		if p.Draft == nil {
-			p.Draft = entry.PR.Draft
+			p.Draft = c.pr.Draft
 		}
 		if p.State == nil || !i.selected(p) {
+			c.excluded = true
 			i.changed(p)
-			delete(i.entries, id)
 			continue
 		}
-		// The PR record outranks search evidence for every field it carries.
-		// A field it omits is not negative evidence, so search proof survives.
-		record, complete := inboxReasons(p, i.q.User)
-		kept := []model.PRRelationship{}
-		if p.Author == "" && slices.Contains(entry.Reasons, model.PRAuthored) {
-			kept = append(kept, model.PRAuthored)
-		}
-		if p.Assignees == nil && slices.Contains(entry.Reasons, model.PRAssigned) {
-			kept = append(kept, model.PRAssigned)
-		}
-		reasons := orderedReasons(record, kept)
-		if slices.ContainsFunc(entry.Reasons, func(r model.PRRelationship) bool { return !slices.Contains(reasons, r) }) {
-			i.changed(p)
-		}
-		if p.RequestedReviewers == nil {
-			// The record cannot confirm or disprove the review request: keep the
-			// candidate pending so finish reports it as unconfirmed.
-			i.pending[id] = true
-			i.entries[id] = model.PRInboxEntry{PR: p, Reasons: reasons}
-			continue
-		}
-		if len(reasons) == 0 {
-			// A team-only or withdrawn request is not a personal relationship.
-			delete(i.entries, id)
-			continue
-		}
-		i.confirmed[id] = complete
-		i.entries[id] = model.PRInboxEntry{PR: p, Reasons: reasons}
+		c.record = &p
 	}
 	return nil
 }
 
-// finish settles completeness. An unconfirmed review candidate is kept with its
-// search reason rather than dropped, and disclosed as unconfirmed.
+// finish derives every candidate's outcome and settles completeness. An
+// unconfirmed review candidate is kept with its search reason rather than
+// dropped, and disclosed as unconfirmed.
 func (i *prInboxCollector) finish() []model.PRInboxEntry {
-	i.purgePrivate()
+	ids := make([]string, 0, len(i.cands))
+	for id := range i.cands {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
 	out := []model.PRInboxEntry{}
-	for id, entry := range i.entries {
-		p := entry.PR
-		if complete, ok := i.confirmed[id]; ok {
-			entry.ReasonsComplete = complete
+	for _, id := range ids {
+		c := i.cands[id]
+		reasons, pending, kept, excluded := i.outcome(c)
+		if excluded {
+			continue
+		}
+		p := c.pr
+		if c.record != nil {
+			p = *c.record
+		}
+		if i.contradicted(c) {
+			i.changed(p)
+		}
+		if !kept {
+			// Every relationship was disproved (for example a team-only request).
+			continue
+		}
+		entry := model.PRInboxEntry{PR: p, Reasons: reasons}
+		if c.record != nil && c.record.RequestedReviewers != nil {
+			_, entry.ReasonsComplete = inboxReasons(p, i.q.User)
 		} else {
-			has := func(r model.PRRelationship) bool { return slices.Contains(entry.Reasons, r) }
+			has := func(r model.PRRelationship) bool { return slices.Contains(reasons, r) }
 			authored := has(model.PRAuthored) || p.Author != "" || i.exhaustive[model.PRAuthored]
 			assigned := has(model.PRAssigned) || p.Assignees != nil || i.exhaustive[model.PRAssigned]
-			review := !i.pending[id] && (has(model.PRReviewRequested) || i.exhaustive[model.PRReviewRequested])
+			review := !pending && (has(model.PRReviewRequested) || i.exhaustive[model.PRReviewRequested])
 			entry.ReasonsComplete = authored && assigned && review
 		}
-		if i.pending[id] {
-			entry.Reasons = orderedReasons(entry.Reasons, []model.PRRelationship{model.PRReviewRequested})
+		if pending {
 			i.s.gap("reasons-incomplete", "Review request found by search was not confirmed as a direct request; it may be a team request.", p.Repo, p.Number)
 		}
 		if !entry.ReasonsComplete {
@@ -399,20 +456,16 @@ func (i *prInboxCollector) search(ctx context.Context) error {
 			}
 			st.page = next
 			st.done = next == 0
-			// The page may have revealed a private repository with earlier hits.
-			i.purgePrivate()
 			// A confirmation stop must not discard the rest of this page: its hits
-			// are still admitted (or disclosed at the ceiling) before returning.
+			// are still recorded (or disclosed at the ceiling) before returning.
 			var stop error
 			for _, p := range page {
 				if !prTargetMatch(p.Repo, i.q.Repos, i.q.Org) {
 					continue
 				}
-				if _, exists := i.entries[prIdentity(p)]; !exists && stop == nil {
-					stop = i.makeRoom(ctx)
-					if i.s.publicOnly && i.s.privateRepos[strings.ToLower(p.Repo)] {
-						// Confirmation just excluded this hit's repository.
-						continue
+				if stop == nil && i.full() {
+					if c := i.cands[prIdentity(p)]; c == nil || !i.keptNow(c) {
+						stop = i.makeRoom(ctx)
 					}
 				}
 				if !i.hit(p, st.role) {

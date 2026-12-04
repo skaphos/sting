@@ -348,6 +348,110 @@ func TestPRInboxAuthenticatedQueryReresolvesIdentity(t *testing.T) {
 	}
 }
 
+// pagedInboxFixture serves each relationship stream as the given pages (with a
+// next link while pages remain) and PR records through read.
+func pagedInboxFixture(t *testing.T, pages map[string][][]any, read func(w http.ResponseWriter, n int)) *prFixture {
+	t.Helper()
+	var f *prFixture
+	f = newPRFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/repos/acme/api/pulls/") {
+			n, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/repos/acme/api/pulls/"))
+			read(w, n)
+			return
+		}
+		page := 1
+		if v := r.URL.Query().Get("page"); v != "" {
+			page, _ = strconv.Atoi(v)
+		}
+		stream := pages[inboxRole(r.URL.Query().Get("q"))]
+		items := []any{}
+		if page <= len(stream) {
+			items = stream[page-1]
+		}
+		if page < len(stream) {
+			next := *r.URL
+			query := next.Query()
+			query.Set("page", strconv.Itoa(page+1))
+			next.RawQuery = query.Encode()
+			w.Header().Set("Link", fmt.Sprintf("<%s%s>; rel=\"next\"", f.server.URL, next.RequestURI()))
+		}
+		prJSON(t, w, map[string]any{"total_count": len(items), "items": items})
+	})
+	return f
+}
+
+// TestPRInboxOutcomeIsOrderIndependent feeds the same hits and PR records in
+// different page and confirmation orders. A small ceiling forces review
+// candidates to be confirmed before the author and assignee pages arrive; the
+// result must match collecting everything first and confirming last.
+//
+//	#1 team-only review request, record omits assignees; assignee search proves assigned
+//	#2 direct review request
+//	#3 record shows it closed; a stale author hit must not re-admit it
+//	#4 team-only, record names another author; a stale author hit is a contradiction
+func TestPRInboxOutcomeIsOrderIndependent(t *testing.T) {
+	read := func(w http.ResponseWriter, n int) {
+		p := prPayload(n)
+		p["user"] = map[string]any{"login": "other"}
+		p["requested_reviewers"] = []any{}
+		switch n {
+		case 1:
+			p["requested_teams"] = []any{map[string]any{"slug": "reviewers"}}
+			delete(p, "assignees")
+		case 2:
+			p["requested_reviewers"] = []any{map[string]any{"login": "octocat"}}
+		case 3:
+			p["state"] = "closed"
+			p["requested_reviewers"] = []any{map[string]any{"login": "octocat"}}
+		case 4:
+			p["requested_teams"] = []any{map[string]any{"slug": "reviewers"}}
+			p["assignees"] = []any{}
+		}
+		prJSON(t, w, p)
+	}
+	review := func(order ...int) []any {
+		out := []any{}
+		for _, n := range order {
+			out = append(out, inboxHit(n, "other"))
+		}
+		return out
+	}
+	authored := []any{inboxHit(3, "octocat"), inboxHit(4, "octocat")}
+	assigned := []any{inboxHit(1, "other", "octocat")}
+	two := 2
+	for _, tc := range []struct {
+		name   string
+		pages  map[string][][]any
+		maxPRs *int
+		cost   int
+	}{
+		{"confirm-last", map[string][][]any{"author": {authored}, "assignee": {assigned}, "review": {review(1, 2, 3, 4)}}, nil, 7},
+		{"confirm-early", map[string][][]any{"author": {{}, authored}, "assignee": {{}, assigned}, "review": {review(1, 2, 3, 4)}}, &two, 9},
+		{"confirm-early-reversed", map[string][][]any{"author": {{}, authored}, "assignee": {{}, assigned}, "review": {review(4, 3, 2, 1)}}, &two, 9},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := pagedInboxFixture(t, tc.pages, read)
+			got := inboxCollect(t, f, config.PRInboxRequest{User: "octocat", MaxPRs: tc.maxPRs})
+			one, ok1 := inboxEntry(got, 1)
+			two, ok2 := inboxEntry(got, 2)
+			if got.Count != 2 || !ok1 || !ok2 || got.Cost.Consumed != tc.cost {
+				t.Fatalf("order changed the inbox: %+v", got)
+			}
+			if !slices.Equal(one.Reasons, []model.PRRelationship{model.PRAssigned}) || one.ReasonsComplete {
+				t.Fatalf("assignment omitted by the record was lost: %+v", one)
+			}
+			if !slices.Equal(two.Reasons, []model.PRRelationship{model.PRReviewRequested}) || !two.ReasonsComplete {
+				t.Fatalf("direct review request: %+v", two)
+			}
+			for _, n := range []int{3, 4} {
+				if !slices.ContainsFunc(got.Disclosures, func(d model.PRDisclosure) bool { return d.Kind == "provider-changed" && d.Number == n }) {
+					t.Fatalf("contradiction for #%d not disclosed: %+v", n, got.Disclosures)
+				}
+			}
+		})
+	}
+}
+
 // TestPRInboxConfirmationOmissionsAreNotContradictions covers a PR record that
 // omits state or requested_reviewers: neither is evidence against the search
 // hit, so the candidate survives without a provider-changed disclosure.
