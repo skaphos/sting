@@ -144,6 +144,32 @@ func TestCeilingOfOneRejectsSecondRequest(t *testing.T) {
 	}
 }
 
+func TestAdmitDoesNotConsume(t *testing.T) {
+	t.Parallel()
+	stub := &stubTransport{}
+	tr := apibudget.NewTransport(stub, 1)
+
+	if err := tr.Admit(newRequest(t)); err != nil {
+		t.Fatalf("Admit with budget left = %v", err)
+	}
+	if tr.Consumed() != 0 {
+		t.Fatalf("Admit consumed %d, want 0", tr.Consumed())
+	}
+	if _, err := tr.RoundTrip(newRequest(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Admit(newRequest(t)); !errors.Is(err, apibudget.ErrBudgetExceeded) {
+		t.Fatalf("Admit with budget spent = %v, want ErrBudgetExceeded", err)
+	}
+	unmetered := newRequest(t).WithContext(apibudget.Unmetered(context.Background()))
+	if err := tr.Admit(unmetered); err != nil {
+		t.Errorf("Admit(unmetered) = %v, want nil", err)
+	}
+	if err := apibudget.NewTransport(stub, 0).Admit(newRequest(t)); err != nil {
+		t.Errorf("Admit(uncapped) = %v, want nil", err)
+	}
+}
+
 // TestZeroCeilingIsUncappedButCounted pins the documented meaning of 0: an
 // intentional uncapped run still has to report what it spent.
 func TestZeroCeilingIsUncappedButCounted(t *testing.T) {

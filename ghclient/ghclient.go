@@ -16,14 +16,17 @@ import (
 	"github.com/google/go-github/v93/github"
 	"github.com/skaphos/sting/internal/activity"
 	"github.com/skaphos/sting/internal/apibudget"
+	"github.com/skaphos/sting/internal/ghrate"
 	"github.com/skaphos/sting/internal/patch"
 	"github.com/skaphos/sting/model"
 	"golang.org/x/sync/errgroup"
 )
 
 // httpTimeout bounds each HTTP request the client makes so a hung connection
-// cannot stall a scan indefinitely. It is per-request (each page), not for the
-// whole Collect, which the caller bounds via context.
+// cannot stall a scan indefinitely. It is per-attempt (each page, and each
+// rate-limit retry of it), not for the whole Collect, which the caller bounds
+// via context. The rate governor applies it rather than http.Client.Timeout,
+// which would also cut short a legitimate rate-limit wait.
 const httpTimeout = 30 * time.Second
 
 // maxPages bounds every pagination loop so a server that always advertises
@@ -53,12 +56,16 @@ const defaultConcurrency = 8
 func apiError(op string, err error) error {
 	var rl *github.RateLimitError
 	if errors.As(err, &rl) {
-		return fmt.Errorf("%s: github rate limit exceeded (resets %s): %w",
-			op, rl.Rate.Reset.UTC().Format(time.RFC3339), err)
+		return fmt.Errorf("%s: github %srate limit exceeded (resets %s): %w",
+			op, rateLimitResource(err), rl.Rate.Reset.UTC().Format(time.RFC3339), err)
 	}
 	var ab *github.AbuseRateLimitError
 	if errors.As(err, &ab) {
-		return fmt.Errorf("%s: github secondary rate limit, retry later: %w", op, err)
+		retry := rateLimitRetry(err)
+		if retry == "" {
+			retry = "retry later"
+		}
+		return fmt.Errorf("%s: github secondary rate limit, %s: %w", op, retry, err)
 	}
 	return fmt.Errorf("%s: %w", op, err)
 }
@@ -142,6 +149,11 @@ type Client struct {
 	budget        *apibudget.Transport
 	budgetCeiling int
 	budgetEnabled bool
+
+	// rates is the registry the client's rate governor comes from; nil means
+	// the process-wide default, which is what lets concurrent tool calls
+	// coordinate. Tests substitute an isolated registry with a fake clock.
+	rates *ghrate.Registry
 }
 
 // New builds a Client. token may be empty (unauthenticated, heavily rate
@@ -164,16 +176,28 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	// (an http.Client with no timeout) so a stalled request cannot hang a scan
 	// and so the global default client is never mutated. WithHTTPClient copies
 	// the client, preserving the Timeout; WithAuthToken wraps only the transport.
-	httpClient := &http.Client{Timeout: httpTimeout}
+	base := http.DefaultTransport
 	if c.budgetEnabled {
 		// Wrap the default transport, then let go-github's auth wrapper sit on
 		// top: authenticated requests still pass through the counter, so the
 		// accounting covers every request rather than only anonymous ones.
 		c.budget = apibudget.NewTransport(http.DefaultTransport, c.budgetCeiling)
-		httpClient.Transport = c.budget
+		base = c.budget
 	}
+	// The rate governor sits above the budget so every rate-limit retry is
+	// dispatched through it: a retry is counted, and an exhausted budget stops
+	// the retrying. The per-attempt timeout lives in the governor (see
+	// httpTimeout), so the http.Client carries none.
+	rates := c.rates
+	if rates == nil {
+		rates = ghrate.Default()
+	}
+	httpClient := &http.Client{Transport: rates.Governor(rateKey(baseURL, token)).Transport(base, httpTimeout)}
 
-	ghOpts := []github.ClientOptionsFunc{github.WithHTTPClient(httpClient)}
+	// go-github's own per-client rate check is disabled: it fails a request
+	// outright from one client's private view, before the shared governor can
+	// wait out a short reset or use what other clients have learned.
+	ghOpts := []github.ClientOptionsFunc{github.WithHTTPClient(httpClient), github.WithDisableRateLimitCheck()}
 	if token != "" {
 		ghOpts = append(ghOpts, github.WithAuthToken(token))
 	}

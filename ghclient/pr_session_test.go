@@ -77,7 +77,9 @@ func TestPRSessionCanceledAndRedirectCosts(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || f.count() != 2 {
 		t.Fatalf("cancellation dispatched: %v, %d", err, f.count())
 	}
-	if fresh.client.gh.Client().Timeout != httpTimeout {
-		t.Fatal("lost request timeout")
+	// The request timeout is applied per attempt by the rate governor; a
+	// client-wide timeout would also cut short a rate-limit wait.
+	if fresh.client.gh.Client().Timeout != 0 {
+		t.Fatal("client-wide timeout would cap rate-limit waits")
 	}
 }
