@@ -376,16 +376,20 @@ func (c *Client) searchByAuthor(ctx context.Context, q model.Query) ([]model.Com
 				NextAction: "Split the window or use repos/org scope to gather the remaining evidence.",
 			})
 		}
-		for _, cr := range res.Commits {
+		discarded := false
+		for i, cr := range res.Commits {
 			out = append(out, fromSearchResult(cr))
 			if len(out) >= limit {
+				// Items left on this page are matches beyond the cap, even
+				// when no total count or next link says so.
+				discarded = i < len(res.Commits)-1
 				break
 			}
 		}
 		if len(out) >= limit {
-			// The cap is reached. Anything beyond it is known from the total
-			// count (or a next page when no total was reported), not by fetching.
-			more = res.GetTotal() > len(out) || (resp != nil && resp.NextPage > 0)
+			// The cap is reached. Anything beyond it is known from items cut
+			// from this page, the total count, or a next page, not by fetching.
+			more = discarded || res.GetTotal() > len(out) || (resp != nil && resp.NextPage > 0)
 			break
 		}
 		if resp == nil || resp.NextPage == 0 || nextBeyondCap {

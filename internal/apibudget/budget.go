@@ -224,15 +224,19 @@ func (t *Transport) Report() model.CostReport {
 	rate, search := t.rate, t.search
 	t.mu.Unlock()
 
-	return model.CostReport{
+	rep := model.CostReport{
 		Consumed:       t.Consumed(),
 		Ceiling:        t.ceiling,
 		QuotaRemaining: rate.remaining,
 		QuotaLimit:     rate.limit,
 		QuotaResetsAt:  rate.resetsAt,
-
-		SearchQuotaRemaining: search.remaining,
-		SearchQuotaLimit:     search.limit,
-		SearchQuotaResetsAt:  search.resetsAt,
 	}
+	// Search fields are set only once a search response was observed, so an
+	// unseen quota stays distinguishable from an observed zero.
+	if search.seen {
+		rep.SearchQuotaRemaining = &search.remaining
+		rep.SearchQuotaLimit = &search.limit
+		rep.SearchQuotaResetsAt = &search.resetsAt
+	}
+	return rep
 }
