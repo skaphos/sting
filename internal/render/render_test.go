@@ -70,6 +70,45 @@ func TestMarkdownGrouping(t *testing.T) {
 	}
 }
 
+// TestMarkdownPartialDetailKeepsResultOrder: the enrichment-partial disclosure
+// counts its complete prefix in result order. If Markdown regrouped repos
+// alphabetically, the unenriched acme/alpha commit would print ahead of the
+// enriched skaphos/zeta commit that the disclosure names as the first one.
+func TestMarkdownPartialDetailKeepsResultOrder(t *testing.T) {
+	r := model.Result{
+		Author: "mfacenet",
+		Scope:  model.ScopeOrg,
+		Count:  2,
+		Commits: []model.Commit{
+			{SHA: "aaaaaaa1111", Repo: "skaphos/zeta", Date: time.Date(2026, 5, 20, 0, 0, 0, 0, time.UTC),
+				Message: "Enriched first", Additions: 4, Changes: 4},
+			{SHA: "bbbbbbb2222", Repo: "acme/alpha", Date: time.Date(2026, 5, 28, 0, 0, 0, 0, time.UTC),
+				Message: "Not enriched"},
+		},
+		Truncated: true,
+		Disclosures: []model.Disclosure{{
+			Kind: model.DisclosureEnrichmentPartial, Reason: "Complete detail for the first 1 of 2 commits", NextAction: "raise it",
+		}},
+	}
+	md := Markdown(r)
+	first, second := strings.Index(md, "Enriched first"), strings.Index(md, "Not enriched")
+	if first == -1 || second == -1 || first > second {
+		t.Errorf("partial-detail commits not in result order (first=%d second=%d):\n%s", first, second, md)
+	}
+	if !strings.Contains(md, "`skaphos/zeta` `aaaaaaa`") || !strings.Contains(md, "`acme/alpha` `bbbbbbb`") {
+		t.Errorf("result-order lines must name their repository:\n%s", md)
+	}
+	if strings.Contains(md, "## acme/alpha") {
+		t.Errorf("partial-detail output must not regroup by repository:\n%s", md)
+	}
+
+	// Without the disclosure, grouping is unchanged.
+	r.Disclosures = nil
+	if md := Markdown(r); !strings.Contains(md, "## acme/alpha") {
+		t.Errorf("complete output lost its repository grouping:\n%s", md)
+	}
+}
+
 func TestMarkdownEmpty(t *testing.T) {
 	r := model.Result{Author: "x", Scope: model.ScopeSearch, Count: 0}
 	md := Markdown(r)

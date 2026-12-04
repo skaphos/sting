@@ -13,7 +13,7 @@ import (
 )
 
 var prClock = time.Date(2026, 8, 25, 13, 0, 0, 0, time.UTC)
-var prReadPath = regexp.MustCompile(`^/(user|search/issues|orgs/[^/]+/repos|repos/[^/]+/[^/]+/(pulls|issues/[0-9]+/events))$`)
+var prReadPath = regexp.MustCompile(`^/(user|search/issues|orgs/[^/]+/repos|repos/[^/]+/[^/]+/(pulls(/[0-9]+)?|issues/[0-9]+/events))$`)
 
 type prFixture struct {
 	server   *httptest.Server

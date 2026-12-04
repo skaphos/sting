@@ -18,7 +18,7 @@ var mcpCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		server, err := mcpserver.New(cfg, mcpserver.WithDiagnostics(diagnostics(cmd)))
+		server, err := mcpserver.New(cfg, mcpserver.WithDiagnostics(diagnostics(cmd)), mcpserver.WithVersion(resolved().Version))
 		if err != nil {
 			return err
 		}

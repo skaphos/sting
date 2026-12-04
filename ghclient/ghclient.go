@@ -17,14 +17,17 @@ import (
 	"github.com/skaphos/sting/internal/activity"
 	"github.com/skaphos/sting/internal/apibudget"
 	"github.com/skaphos/sting/internal/baseurl"
+	"github.com/skaphos/sting/internal/ghrate"
 	"github.com/skaphos/sting/internal/patch"
 	"github.com/skaphos/sting/model"
 	"golang.org/x/sync/errgroup"
 )
 
 // httpTimeout bounds each HTTP request the client makes so a hung connection
-// cannot stall a scan indefinitely. It is per-request (each page), not for the
-// whole Collect, which the caller bounds via context.
+// cannot stall a scan indefinitely. It is per-attempt (each page, and each
+// rate-limit retry of it), not for the whole Collect, which the caller bounds
+// via context. The rate governor applies it rather than http.Client.Timeout,
+// which would also cut short a legitimate rate-limit wait.
 const httpTimeout = 30 * time.Second
 
 // maxPages bounds every pagination loop so a server that always advertises
@@ -54,12 +57,16 @@ const defaultConcurrency = 8
 func apiError(op string, err error) error {
 	var rl *github.RateLimitError
 	if errors.As(err, &rl) {
-		return fmt.Errorf("%s: github rate limit exceeded (resets %s): %w",
-			op, rl.Rate.Reset.UTC().Format(time.RFC3339), err)
+		return fmt.Errorf("%s: github %srate limit exceeded (resets %s): %w",
+			op, rateLimitResource(err), rl.Rate.Reset.UTC().Format(time.RFC3339), err)
 	}
 	var ab *github.AbuseRateLimitError
 	if errors.As(err, &ab) {
-		return fmt.Errorf("%s: github secondary rate limit, retry later: %w", op, err)
+		retry := rateLimitRetry(err)
+		if retry == "" {
+			retry = "retry later"
+		}
+		return fmt.Errorf("%s: github secondary rate limit, %s: %w", op, retry, err)
 	}
 	return fmt.Errorf("%s: %w", op, err)
 }
@@ -143,6 +150,11 @@ type Client struct {
 	budget        *apibudget.Transport
 	budgetCeiling int
 	budgetEnabled bool
+
+	// rates is the registry the client's rate governor comes from; nil means
+	// the process-wide default, which is what lets concurrent tool calls
+	// coordinate. Tests substitute an isolated registry with a fake clock.
+	rates *ghrate.Registry
 }
 
 // New builds a Client. token may be empty (unauthenticated, heavily rate
@@ -175,17 +187,33 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	// (an http.Client with no timeout) so a stalled request cannot hang a scan
 	// and so the global default client is never mutated. WithHTTPClient copies
 	// the client, preserving the Timeout; WithAuthToken wraps only the transport.
-	httpClient := &http.Client{Timeout: httpTimeout}
+	base := http.DefaultTransport
 	if c.budgetEnabled {
 		// Wrap the default transport, then let go-github's auth wrapper sit on
 		// top: authenticated requests still pass through the counter, so the
 		// accounting covers every request rather than only anonymous ones.
 		c.budget = apibudget.NewTransport(http.DefaultTransport, c.budgetCeiling)
-		httpClient.Transport = c.budget
+		base = c.budget
 	}
-	httpClient.Transport = locationGuard{next: httpClient.Transport}
+	// The rate governor sits above the budget so every rate-limit retry is
+	// dispatched through it: a retry is counted, and an exhausted budget stops
+	// the retrying. The per-attempt timeout lives in the governor (see
+	// httpTimeout), so the http.Client carries none.
+	rates := c.rates
+	if rates == nil {
+		rates = ghrate.Default()
+	}
+	//
+	// locationGuard sits outermost, directly under net/http's redirect
+	// handling, so an unparseable Location is dropped from every response the
+	// client sees, governor retries included.
+	governed := rates.Governor(rateKey(baseURL, token)).Transport(base, httpTimeout)
+	httpClient := &http.Client{Transport: locationGuard{next: governed}}
 
-	ghOpts := []github.ClientOptionsFunc{github.WithHTTPClient(httpClient)}
+	// go-github's own per-client rate check is disabled: it fails a request
+	// outright from one client's private view, before the shared governor can
+	// wait out a short reset or use what other clients have learned.
+	ghOpts := []github.ClientOptionsFunc{github.WithHTTPClient(httpClient), github.WithDisableRateLimitCheck()}
 	if token != "" {
 		ghOpts = append(ghOpts, github.WithAuthToken(token))
 	}
@@ -267,6 +295,8 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 	// exact fit: if the helpers return more than MaxCommits, evidence was dropped
 	// (Truncated); returning exactly MaxCommits means nothing was dropped and
 	// Truncated must stay false. The final clip below trims the extra probe commit.
+	// Search scope is exempt: its response carries a total count, so it learns
+	// about truncation without spending a scarce search request on the probe.
 	eq := q
 	if eq.MaxCommits > 0 {
 		eq.MaxCommits = q.MaxCommits + 1
@@ -278,10 +308,11 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 		disclosures []model.Disclosure
 		dormant     int
 		err         error
+		searchMore  bool
 	)
 	switch q.Scope {
 	case model.ScopeSearch:
-		commits, disclosures, err = c.searchByAuthor(ctx, eq)
+		commits, disclosures, searchMore, err = c.searchByAuthor(ctx, q)
 	case model.ScopeRepos:
 		commits, err = c.listRepos(ctx, eq)
 	case model.ScopeOrg:
@@ -290,7 +321,7 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 		return model.Result{}, fmt.Errorf("unsupported scope %q", q.Scope)
 	}
 
-	truncated := len(disclosures) > 0
+	truncated := len(disclosures) > 0 || searchMore
 	if q.MaxCommits > 0 && len(commits) > q.MaxCommits {
 		commits = commits[:q.MaxCommits]
 		truncated = true
@@ -330,6 +361,12 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 		if errors.Is(err, apibudget.ErrBudgetExceeded) {
 			res.Disclosures = append(res.Disclosures,
 				activity.BudgetBounded(res.Cost.Consumed, res.Cost.Ceiling))
+			// Discovery spent the whole ceiling, so enrichment never ran:
+			// say so, or the missing detail reads as zero-line commits.
+			if needsDetail(q) && len(commits) > 0 {
+				res.Disclosures = append(res.Disclosures,
+					activity.CommitDetailPartial(0, len(commits)))
+			}
 			return res, nil
 		}
 		return res, err
@@ -346,9 +383,16 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 	// detail could be fetched. The result is now returned alongside the error,
 	// with Truncated set to signal that it is incomplete, so a caller can use
 	// the partial evidence instead of throwing it away.
-	var enrichErr error
+	//
+	// Under a request ceiling, enrichment proceeds in result order and stops
+	// where the budget runs out; an enrichment-partial disclosure then states
+	// how long the prefix of commits with complete detail is.
+	var (
+		enrichErr error
+		enriched  int
+	)
 	if needsDetail(q) {
-		enrichErr = c.enrichDetails(ctx, commits, q)
+		enriched, enrichErr = c.enrichDetails(ctx, commits, q)
 		if enrichErr != nil {
 			truncated = true
 		}
@@ -372,14 +416,18 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 	}
 	if errors.Is(enrichErr, apibudget.ErrBudgetExceeded) {
 		res.Disclosures = append(res.Disclosures,
-			activity.BudgetBounded(res.Cost.Consumed, res.Cost.Ceiling))
+			activity.BudgetBounded(res.Cost.Consumed, res.Cost.Ceiling),
+			activity.CommitDetailPartial(enriched, len(commits)))
 		return res, nil
 	}
 	return res, enrichErr
 }
 
-// searchByAuthor uses GitHub's global commit search index.
-func (c *Client) searchByAuthor(ctx context.Context, q model.Query) ([]model.Commit, []model.Disclosure, error) {
+// searchByAuthor uses GitHub's global commit search index. q.MaxCommits is the
+// real cap, not a probe-inclusive one: the returned bool reports whether
+// matching commits beyond the cap exist, decided from the response's total
+// count so an exact fit never costs a second search request.
+func (c *Client) searchByAuthor(ctx context.Context, q model.Query) ([]model.Commit, []model.Disclosure, bool, error) {
 	const searchResultCap = 1000
 	limit := searchResultCap
 	if q.MaxCommits > 0 {
@@ -393,17 +441,17 @@ func (c *Client) searchByAuthor(ctx context.Context, q model.Query) ([]model.Com
 	}
 	var out []model.Commit
 	var disclosures []model.Disclosure
-	incomplete, capped := false, false
+	incomplete, capped, more := false, false, false
 	for page := 1; ; page++ {
 		if page > maxPages {
-			return out, disclosures, fmt.Errorf("search commits: exceeded max pages (%d)", maxPages)
+			return out, disclosures, false, fmt.Errorf("search commits: exceeded max pages (%d)", maxPages)
 		}
 		res, resp, err := c.gh.Search.Commits(ctx, query, opts)
 		if err != nil {
 			// Return the pages already gathered: a stop partway through
 			// discovery still produced real evidence, and discarding it is the
 			// blindness Constitution VI forbids.
-			return out, disclosures, apiError("search commits", err)
+			return out, disclosures, false, apiError("search commits", err)
 		}
 		// Every page can report a timeout independently, including an empty
 		// page. Keep returned commits and continue, but never claim completeness.
@@ -424,13 +472,20 @@ func (c *Client) searchByAuthor(ctx context.Context, q model.Query) ([]model.Com
 				NextAction: "Split the window or use repos/org scope to gather the remaining evidence.",
 			})
 		}
-		for _, cr := range res.Commits {
+		discarded := false
+		for i, cr := range res.Commits {
 			out = append(out, fromSearchResult(cr))
 			if len(out) >= limit {
+				// Items left on this page are matches beyond the cap, even
+				// when no total count or next link says so.
+				discarded = i < len(res.Commits)-1
 				break
 			}
 		}
 		if len(out) >= limit {
+			// The cap is reached. Anything beyond it is known from items cut
+			// from this page, the total count, or a next page, not by fetching.
+			more = discarded || res.GetTotal() > len(out) || (resp != nil && resp.NextPage > 0)
 			break
 		}
 		if resp == nil || resp.NextPage == 0 || nextBeyondCap {
@@ -438,7 +493,7 @@ func (c *Client) searchByAuthor(ctx context.Context, q model.Query) ([]model.Com
 		}
 		opts.Page = resp.NextPage
 	}
-	return out, disclosures, nil
+	return out, disclosures, more, nil
 }
 
 func queryDateBasis(q model.Query) string {
@@ -781,59 +836,174 @@ func remainingQuery(q model.Query, have int) model.Query {
 	return q
 }
 
-// enrichDetails fills each commit's stats/files/diffs concurrently, bounded by
-// c.concurrency. Each worker writes only its own slice element, so the result
-// order is unchanged. The first failure cancels the shared context and aborts
-// the whole scan, matching the prior sequential behavior — a rate limit or auth
-// error is fatal, not something to skip per commit.
-func (c *Client) enrichDetails(ctx context.Context, commits []model.Commit, q model.Query) error {
-	g, ctx := errgroup.WithContext(ctx)
+// maxDetailRequestCost is the most counted requests one GetCommit call can
+// take. The budget transport counts every round trip, and net/http follows
+// redirects on its own — a renamed repository answers every detail call with
+// one — sending at most ten requests per call before it gives up on a redirect
+// chain. A concurrent batch that reserves this much per call can never be
+// refused by the ceiling part way through.
+const maxDetailRequestCost = 10
+
+// enrichDetails fills commit stats/files/diffs and returns the length of the
+// prefix of commits, in result order, that carry their complete requested
+// detail. Commits after that prefix may carry complete, partial or no detail.
+//
+// Under a ceiling, which commits get detail must be decided by their position
+// in the result, never by which concurrent request lost a race for the last
+// unit of capacity. A detail call usually costs one request but can cost up to
+// maxDetailRequestCost when it is redirected, so first pages are fetched
+// concurrently only in batches the remaining budget covers at that worst case;
+// once it cannot cover even one, they are fetched one at a time in result
+// order with a check before each, and the first refusal ends the pass. The
+// extra file pages a large commit needs are then fetched in result order with
+// a check before each one. A stop anywhere keeps the pages already fetched,
+// and the returned count is measured from what was fetched, not predicted from
+// the budget.
+//
+// When the ceiling leaves commits without complete detail it returns
+// apibudget.ErrBudgetExceeded alongside the count. Any other failure cancels
+// the fan-out and is returned as is — a rate limit or auth error is fatal, not
+// something to skip per commit. Each worker writes only its own slice element,
+// so the result order is unchanged.
+func (c *Client) enrichDetails(ctx context.Context, commits []model.Commit, q model.Query) (int, error) {
+	states := make([]detailState, len(commits))
+	if c.budgetRemaining() == math.MaxInt {
+		// Uncapped, every worker follows all of its commit's pages itself.
+		if err := c.detailBatch(ctx, commits, q, states, false); err != nil {
+			return completePrefix(states), err
+		}
+		return len(commits), nil
+	}
+
+	first := 0 // commits[:first] have their first detail page
+	for first < len(commits) {
+		remaining := c.budgetRemaining()
+		if remaining <= 0 {
+			break
+		}
+		if n := min(len(commits)-first, remaining/maxDetailRequestCost); n > 0 {
+			if err := c.detailBatch(ctx, commits[first:first+n], q, states[first:first+n], true); err != nil {
+				return completePrefix(states), err
+			}
+			first += n
+			continue
+		}
+		err := c.fetchDetails(ctx, &commits[first], q, &states[first], true, true)
+		if errors.Is(err, apibudget.ErrBudgetExceeded) {
+			break
+		}
+		if err != nil {
+			return completePrefix(states), err
+		}
+		first++
+	}
+
+	for i := range first {
+		if states[i].next == 0 {
+			continue
+		}
+		if err := c.fetchDetails(ctx, &commits[i], q, &states[i], false, true); err != nil {
+			return completePrefix(states), err
+		}
+	}
+	if k := completePrefix(states); k < len(commits) {
+		return k, apibudget.ErrBudgetExceeded
+	}
+	return len(commits), nil
+}
+
+// detailBatch fetches detail for every commit concurrently, bounded by
+// c.concurrency: only the first page each with onePage, every page otherwise.
+// The first failure cancels the rest.
+func (c *Client) detailBatch(ctx context.Context, commits []model.Commit, q model.Query, states []detailState, onePage bool) error {
+	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(c.concurrency)
 	for i := range commits {
-		cm := &commits[i]
 		g.Go(func() error {
-			owner, repo, ok := splitRepo(cm.Repo)
-			if !ok {
-				return fmt.Errorf("invalid repo %q", cm.Repo)
-			}
-			return c.fillDetails(ctx, owner, repo, cm, q)
+			return c.fetchDetails(gctx, &commits[i], q, &states[i], onePage, false)
 		})
 	}
 	return g.Wait()
 }
 
-func (c *Client) fillDetails(ctx context.Context, owner, repo string, cm *model.Commit, q model.Query) error {
-	opts := &github.ListOptions{PerPage: c.perPage}
-	var files []*github.CommitFile
+// completePrefix counts the leading commits whose detail is complete: at least
+// one page fetched and no further page outstanding.
+func completePrefix(states []detailState) int {
+	for i, st := range states {
+		if st.pages == 0 || st.next != 0 {
+			return i
+		}
+	}
+	return len(states)
+}
+
+// detailState carries one commit's detail pagination between fetchDetails
+// calls: the raw files gathered so far (released once no page is outstanding),
+// the next page to fetch (0 once the last page is in), and how many pages have
+// been fetched.
+type detailState struct {
+	files []*github.CommitFile
+	next  int
+	pages int
+}
+
+// fetchDetails fetches commit detail pages for cm, starting at st.next, until
+// the last page or, with onePage, after a single page. With guard it checks the
+// request budget before each page and stops with apibudget.ErrBudgetExceeded
+// instead of dispatching a request the ceiling would refuse. Whatever has been
+// gathered is written to cm on every return, so a stop keeps it.
+func (c *Client) fetchDetails(ctx context.Context, cm *model.Commit, q model.Query, st *detailState, onePage, guard bool) error {
+	owner, repo, ok := splitRepo(cm.Repo)
+	if !ok {
+		return fmt.Errorf("invalid repo %q", cm.Repo)
+	}
 	needFiles := q.IncludeFiles || q.IncludeDiffs
-	for page := 1; ; page++ {
-		if page > maxPages {
+	defer func() {
+		if needFiles {
+			cm.Files = githubFiles(st.files, q)
+		}
+		// The raw files carry every provider patch, even ones the query
+		// never returns; hold them only while another page is still due.
+		if st.next == 0 {
+			st.files = nil
+		}
+		if cm.Changes == 0 && (cm.Additions != 0 || cm.Deletions != 0) {
+			cm.Changes = cm.Additions + cm.Deletions
+		}
+	}()
+
+	opts := &github.ListOptions{PerPage: c.perPage, Page: st.next}
+	for {
+		if st.pages >= maxPages {
 			return fmt.Errorf("get commit details %s/%s@%s: exceeded max pages (%d)", owner, repo, cm.SHA, maxPages)
+		}
+		if guard && c.budgetRemaining() <= 0 {
+			return apibudget.ErrBudgetExceeded
 		}
 		rc, resp, err := c.gh.Repositories.GetCommit(ctx, owner, repo, cm.SHA, opts)
 		if err != nil {
 			return apiError(fmt.Sprintf("get commit details %s/%s@%s", owner, repo, cm.SHA), err)
 		}
+		st.pages++
 		if s := rc.GetStats(); s != nil {
 			cm.Additions = s.GetAdditions()
 			cm.Deletions = s.GetDeletions()
 			cm.Changes = s.GetTotal()
 		}
-		if needFiles {
-			files = append(files, rc.Files...)
+		st.next = 0
+		if !needFiles {
+			return nil
 		}
-		if resp.NextPage == 0 || !needFiles {
-			break
+		st.files = append(st.files, rc.Files...)
+		if resp == nil || resp.NextPage == 0 {
+			return nil
+		}
+		st.next = resp.NextPage
+		if onePage {
+			return nil
 		}
 		opts.Page = resp.NextPage
 	}
-	if needFiles {
-		cm.Files = githubFiles(files, q)
-	}
-	if cm.Changes == 0 && (cm.Additions != 0 || cm.Deletions != 0) {
-		cm.Changes = cm.Additions + cm.Deletions
-	}
-	return nil
 }
 
 func githubFiles(files []*github.CommitFile, q model.Query) []model.File {

@@ -16,10 +16,10 @@ import (
 // GetPRsInput is the windowed PR tool input; omitted pointer fields inherit defaults.
 type GetPRsInput struct {
 	Provider    string   `json:"provider,omitempty" jsonschema:"github only"`
-	Scope       string   `json:"scope,omitempty" jsonschema:"search, repos, or org"`
-	Author      string   `json:"author,omitempty" jsonschema:"PR author login, required for search"`
+	Scope       string   `json:"scope,omitempty" jsonschema:"search (requires an author, an org, or repos; with org about 1-10 requests), repos (at least 1 request per repo), or org (at least 1 request per org repo); every PR found also costs about 1 history request"`
+	Author      string   `json:"author,omitempty" jsonschema:"PR author login; required for search unless an org or repos bound it"`
 	Repos       []string `json:"repos,omitempty"`
-	Org         string   `json:"org,omitempty"`
+	Org         string   `json:"org,omitempty" jsonschema:"organization; with scope=search it narrows the search to that org (preferred for one author's PRs), required for scope=org"`
 	Since       string   `json:"since,omitempty" jsonschema:"start of window, RFC3339 or YYYY-MM-DD (UTC start of day); if omitted, window is used"`
 	Until       string   `json:"until,omitempty" jsonschema:"end of window, RFC3339 or YYYY-MM-DD (a date covers the whole UTC day); defaults to now"`
 	Window      string   `json:"window,omitempty"`
@@ -28,7 +28,7 @@ type GetPRsInput struct {
 	Role        string   `json:"role,omitempty" jsonschema:"author only"`
 	Draft       *bool    `json:"draft,omitempty"`
 	MaxPRs      *int     `json:"max_prs,omitempty"`
-	MaxRequests *int     `json:"max_requests,omitempty"`
+	MaxRequests *int     `json:"max_requests,omitempty" jsonschema:"cap provider requests for this call; defaults to 500, 0 is uncapped. A stop returns partial results with a request-budget disclosure: narrow the window, raise it, or use scope=search with org"`
 }
 
 var collectPRs = func(ctx context.Context, cfg config.Config, q model.PRQuery, opts ...commitclient.Option) (model.PRResult, error) {

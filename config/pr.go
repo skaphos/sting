@@ -144,14 +144,13 @@ func (cfg Config) prTargets(scope model.Scope, requested []string, requestedOrg 
 		org = ""
 	}
 	if org != "" && !ghLoginRe.MatchString(org) {
-		return nil, "", fmt.Errorf("invalid GitHub organization")
+		return nil, "", fmt.Errorf("invalid GitHub organization %q in org", org)
 	}
 	out := make([]string, 0, len(repos))
 	for _, repo := range repos {
 		repo = strings.TrimSpace(repo)
-		parts := strings.Split(repo, "/")
-		if len(parts) != 2 || !ghLoginRe.MatchString(parts[0]) || !ghRepoNameRe.MatchString(parts[1]) || parts[1] == "." || parts[1] == ".." {
-			return nil, "", fmt.Errorf("invalid GitHub repository (want owner/name)")
+		if !validGitHubRepo(repo) {
+			return nil, "", fmt.Errorf("invalid GitHub repository %q in repos (want owner/name)", repo)
 		}
 		out = append(out, strings.ToLower(repo))
 	}

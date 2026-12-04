@@ -3,6 +3,7 @@ package apibudget_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
@@ -140,6 +141,32 @@ func TestCeilingOfOneRejectsSecondRequest(t *testing.T) {
 	}
 	if _, err := tr.RoundTrip(newRequest(t)); !errors.Is(err, apibudget.ErrBudgetExceeded) {
 		t.Fatalf("second request error = %v, want ErrBudgetExceeded", err)
+	}
+}
+
+func TestAdmitDoesNotConsume(t *testing.T) {
+	t.Parallel()
+	stub := &stubTransport{}
+	tr := apibudget.NewTransport(stub, 1)
+
+	if err := tr.Admit(newRequest(t)); err != nil {
+		t.Fatalf("Admit with budget left = %v", err)
+	}
+	if tr.Consumed() != 0 {
+		t.Fatalf("Admit consumed %d, want 0", tr.Consumed())
+	}
+	if _, err := tr.RoundTrip(newRequest(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Admit(newRequest(t)); !errors.Is(err, apibudget.ErrBudgetExceeded) {
+		t.Fatalf("Admit with budget spent = %v, want ErrBudgetExceeded", err)
+	}
+	unmetered := newRequest(t).WithContext(apibudget.Unmetered(context.Background()))
+	if err := tr.Admit(unmetered); err != nil {
+		t.Errorf("Admit(unmetered) = %v, want nil", err)
+	}
+	if err := apibudget.NewTransport(stub, 0).Admit(newRequest(t)); err != nil {
+		t.Errorf("Admit(uncapped) = %v, want nil", err)
 	}
 }
 
@@ -497,5 +524,106 @@ func TestMeteredIsTheDefault(t *testing.T) {
 	}
 	if got := tr.Consumed(); got != 1 {
 		t.Errorf("Consumed() = %d, want 1: requests are metered unless marked otherwise", got)
+	}
+}
+
+// TestQuotaIsTrackedPerResource covers interleaved search and core responses:
+// each resource keeps its own limit/remaining/reset, so a search response (limit
+// 30) never overwrites the core quota (limit 5000) or the reverse.
+func TestQuotaIsTrackedPerResource(t *testing.T) {
+	t.Parallel()
+	coreReset := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	searchReset := coreReset.Add(time.Minute)
+	headers := []http.Header{
+		{"X-Ratelimit-Resource": {"core"}, "X-Ratelimit-Limit": {"5000"}, "X-Ratelimit-Remaining": {"4990"}, "X-Ratelimit-Reset": {strconv.FormatInt(coreReset.Unix(), 10)}},
+		{"X-Ratelimit-Resource": {"search"}, "X-Ratelimit-Limit": {"30"}, "X-Ratelimit-Remaining": {"29"}, "X-Ratelimit-Reset": {strconv.FormatInt(searchReset.Unix(), 10)}},
+		{"X-Ratelimit-Resource": {"core"}, "X-Ratelimit-Limit": {"5000"}, "X-Ratelimit-Remaining": {"4989"}, "X-Ratelimit-Reset": {strconv.FormatInt(coreReset.Unix(), 10)}},
+		// An unreported resource must not disturb either observation.
+		{"X-Ratelimit-Resource": {"graphql"}, "X-Ratelimit-Limit": {"5000"}, "X-Ratelimit-Remaining": {"1"}, "X-Ratelimit-Reset": {"1"}},
+	}
+	stub := &stubTransport{onCall: func(n int) http.Header { return headers[n-1] }}
+	tr := apibudget.NewTransport(stub, 0)
+	for range headers {
+		if _, err := tr.RoundTrip(newRequest(t)); err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+	}
+
+	got := tr.Report()
+	if got.QuotaLimit != 5000 || got.QuotaRemaining != 4989 || !got.QuotaResetsAt.Equal(coreReset) {
+		t.Errorf("core quota = %d/%d reset %v, want 4989/5000 reset %v",
+			got.QuotaRemaining, got.QuotaLimit, got.QuotaResetsAt, coreReset)
+	}
+	if got.SearchQuotaLimit == nil || got.SearchQuotaRemaining == nil || got.SearchQuotaResetsAt == nil ||
+		*got.SearchQuotaLimit != 30 || *got.SearchQuotaRemaining != 29 || !got.SearchQuotaResetsAt.Equal(searchReset) {
+		t.Errorf("search quota = %v/%v reset %v, want 29/30 reset %v",
+			got.SearchQuotaRemaining, got.SearchQuotaLimit, got.SearchQuotaResetsAt, searchReset)
+	}
+}
+
+// TestSearchOnlyResponsesLeaveCoreQuotaUnseen: a search response must not
+// populate the core fields.
+func TestSearchOnlyResponsesLeaveCoreQuotaUnseen(t *testing.T) {
+	t.Parallel()
+	stub := &stubTransport{header: http.Header{
+		"X-Ratelimit-Resource": {"search"}, "X-Ratelimit-Limit": {"30"}, "X-Ratelimit-Remaining": {"7"},
+	}}
+	tr := apibudget.NewTransport(stub, 0)
+	if _, err := tr.RoundTrip(newRequest(t)); err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	if tr.QuotaSeen() {
+		t.Error("QuotaSeen() = true after only a search response, want false")
+	}
+	got := tr.Report()
+	if got.QuotaLimit != 0 || got.QuotaRemaining != 0 {
+		t.Errorf("core quota = %d/%d, want unset", got.QuotaRemaining, got.QuotaLimit)
+	}
+	if got.SearchQuotaLimit == nil || got.SearchQuotaRemaining == nil ||
+		*got.SearchQuotaLimit != 30 || *got.SearchQuotaRemaining != 7 {
+		t.Errorf("search quota = %v/%v, want 7/30", got.SearchQuotaRemaining, got.SearchQuotaLimit)
+	}
+}
+
+// TestSearchQuotaJSONDistinguishesUnseenFromZero: a core-only report carries no
+// search_quota_* keys (not a zero time), while an exhausted search quota (an
+// observed remaining of 0) is still emitted.
+func TestSearchQuotaJSONDistinguishesUnseenFromZero(t *testing.T) {
+	t.Parallel()
+	marshal := func(h http.Header) map[string]any {
+		t.Helper()
+		tr := apibudget.NewTransport(&stubTransport{header: h}, 0)
+		if _, err := tr.RoundTrip(newRequest(t)); err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+		b, err := json.Marshal(tr.Report())
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		return m
+	}
+
+	core := marshal(http.Header{
+		"X-Ratelimit-Resource": {"core"}, "X-Ratelimit-Limit": {"5000"}, "X-Ratelimit-Remaining": {"4990"},
+	})
+	for _, k := range []string{"search_quota_remaining", "search_quota_limit", "search_quota_resets_at"} {
+		if _, ok := core[k]; ok {
+			t.Errorf("core-only report has %q, want it omitted", k)
+		}
+	}
+
+	exhausted := marshal(http.Header{
+		"X-Ratelimit-Resource": {"search"}, "X-Ratelimit-Limit": {"30"}, "X-Ratelimit-Remaining": {"0"},
+		"X-Ratelimit-Reset": {"1777636800"},
+	})
+	if v, ok := exhausted["search_quota_remaining"]; !ok || v != float64(0) {
+		t.Errorf("search_quota_remaining = %v (present %v), want observed 0", v, ok)
+	}
+	if v, ok := exhausted["search_quota_limit"]; !ok || v != float64(30) {
+		t.Errorf("search_quota_limit = %v (present %v), want 30", v, ok)
 	}
 }

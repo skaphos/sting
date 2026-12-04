@@ -130,6 +130,25 @@ sting auth login github
 sting auth login gitlab
 ```
 
+### Where the token is stored
+
+`sting auth` saves the token in the system keyring (macOS Keychain, Windows
+Credential Manager, or the Secret Service on Linux). If the keyring is not
+available, for example on WSL, a headless server, or in a container, the login
+fails and the token is not saved. sting never writes a token in plaintext unless
+you ask it to: re-run the command with `--insecure-storage` to store the token
+unencrypted in `hosts.yml` in sting's config directory (`~/.config/sting/` by
+default), a file readable only by your user.
+
+If the keyring does not respond in time, the login also fails, but the keyring
+may still store the token afterwards. Once the keyring responds, run
+`sting auth logout` for that provider and host and log in again.
+
+```sh
+sting auth github --insecure-storage
+printf '%s\n' "$GITLAB_PAT" | sting auth gitlab --with-token --insecure-storage
+```
+
 > **GitHub token permissions.** sting only reads data, but the GitHub OAuth login
 > requests the classic `repo` scope, which is the narrowest classic scope that
 > reaches private repositories and which also grants **write** access that sting
@@ -174,8 +193,10 @@ For each provider and host, sting picks the most explicit credential available
 1. **Dedicated PAT**: `--token` / `STING_TOKEN` / config `token` (GitLab:
    `--gitlab-token` / `STING_GITLAB_TOKEN` / `gitlab_token`). An empty value
    counts as unset.
-2. **Stored credential** for that host, saved by `sting auth`: system keyring
-   first, then sting's own `hosts.yml`.
+2. **Stored credential** for that host, saved by `sting auth`. Each host has
+   one stored credential: the one from the most recent `sting auth` login,
+   whether it went to the system keyring or to `hosts.yml`, and whether it is an
+   OAuth token or a `--with-token` PAT. A new login replaces the previous one.
 3. **Anonymous**: public data only. Private repositories are silently absent.
 
 sting never reads `GITHUB_TOKEN`, `GITLAB_TOKEN`, or the `gh`/`glab` stored
@@ -334,7 +355,7 @@ sting --author mfacenet --window 7d
 # JSON for piping into other tools.
 sting --author mfacenet --window 7d -o json
 
-# Within specific repos (most complete; works on private repos with a token).
+# Within specific repos (works on private repos with a token).
 sting --author mfacenet --scope repos --repos skaphos/sting,skaphos/other
 
 # Across every repo in an org.
@@ -364,7 +385,15 @@ scan.
 Every query is also bounded by a request ceiling (`max_requests`, default 500).
 Reaching it returns the evidence gathered so far rather than aborting, so a
 bounded run still exits `0`. JSON and Markdown report the consumed request cost
-and a `budget-bounded` disclosure with the reason and next safe action. If a
+and a `budget-bounded` disclosure with the reason and next safe action. On
+GitHub, when per-commit detail (`--stats`, `--files`, `--diffs`) is requested
+and the ceiling is reached before every commit's detail is fetched, detail is
+fetched in result order and an `enrichment-partial` disclosure states how many
+leading commits are guaranteed complete ("complete detail for the first k of n
+commits"); later commits may carry complete, partial or no detail. Markdown
+then lists commits in that result order, each labelled with its repository,
+instead of grouping them by repository. GitLab
+reports only the `budget-bounded` disclosure in that case. If a
 provider fails after gathering has begun, sting emits the partial evidence and
 still reports the provider error; it does not replace gathered commits with an
 empty result.
@@ -498,8 +527,8 @@ commits omitted by the provider. See the
 | provider | scope    | how it finds commits                                             | notes                                               |
 |----------|----------|------------------------------------------------------------------|-----------------------------------------------------|
 | GitHub   | `search` | GitHub commit search by `author:` (or `author-email:` for emails) | global (public-only) unless scoped; 1000-result cap |
-| GitHub   | `repos`  | lists commits in each `owner/repo` you name, filtered by author  | most complete; supports private repos with a token  |
-| GitHub   | `org`    | enumerates an org's repos, then lists commits in each            | needs org read access for private repos             |
+| GitHub   | `repos`  | lists commits in each `owner/repo` you name, filtered by author  | 1+ request per repo; private repos with a token     |
+| GitHub   | `org`    | enumerates an org's repos, then lists commits in each            | 1+ request per recently pushed repo; needs org read |
 | GitLab   | `repos`  | lists commits in each `group/project` or project ID              | supports nested group paths; GitLab search not used |
 | GitLab   | `org`    | treats `org` as a GitLab group and includes subgroup projects     | needs group/project read access for private data    |
 
@@ -570,10 +599,15 @@ Two requirements for any private-org result:
 - **Indexing** — commit search only covers default branches and skips commits
   attributed to an email not linked to the GitHub account.
 
-For the **most complete** private-org coverage (not limited by the search
-index), prefer `--scope org --org Alaska-Airlines-Shared`, which lists commits
-per repo directly. `search --org` is faster (one query vs. per-repo listings)
-but subject to the indexing caveats above.
+On GitHub, for one author's default-branch work in an org, start with
+`--scope search --org acme`: it costs roughly 1-10 requests (up to 1000 matches)
+but is subject to the indexing caveats above and never sees unmerged PR-branch
+work. GitLab has no search scope. When search reports incomplete or capped
+results, on GitLab, or when you need `--prs`, use `--scope org --org
+acme`, which lists commits per repo directly and costs at least one request per
+repo pushed inside the window (more with `--prs`). If a run stops at the
+request ceiling, raise `--max-requests` (MCP: `max_requests`) or narrow the
+window; on GitHub without `--prs`, search scope with an org also helps.
 
 ### Time window
 
@@ -627,9 +661,14 @@ Use `--no-draft` to exclude drafts. The MCP equivalent is `get_pr_inbox`.
 
 All three reasons are combined and labeled on one entry per PR. Team-only requests,
 fulfilled/removed requests without another current relationship, and completed PRs do
-not qualify. Search verifies relationships through repository PR pages, which share the
-request budget. Provider changes and interrupted verification are disclosed; an incomplete
-report may not contain every match. Neither workflow assigns, reviews, closes, or merges PRs.
+not qualify. Every scope runs three relationship searches (`author:`, `assignee:`, and a
+review-request search), narrowed with `repo:` or `org:` qualifiers; the search that matched
+a PR is the evidence for that reason, so no repository is enumerated. With the credential's
+own identity the review search matches direct requests only (`user-review-requested:@me`);
+with `--user`, each review-request hit is confirmed as direct with one PR read, which shares
+the request budget. A budget stop keeps unconfirmed hits and discloses them. Search index
+lag, provider changes, and unconfirmed reasons are disclosed; an incomplete report may not
+contain every match. Neither workflow assigns, reviews, closes, or merges PRs.
 
 For example, `sting prs --scope org --org acme --time-basis closed --window 2w -o json`
 asks what closed during the window; `sting inbox --scope repos --repos acme/api -o json`

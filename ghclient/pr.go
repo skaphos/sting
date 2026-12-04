@@ -17,6 +17,9 @@ import (
 )
 
 type prSession struct {
+	// inbox marks the PR inbox, which discovers every scope through search, so
+	// its recovery guidance cannot point at repository listing.
+	inbox        bool
 	publicOnly   bool
 	privateRepos map[string]bool
 	closedIssues map[string]bool
@@ -35,7 +38,7 @@ func (c *Client) newPRSession(limit int) (*prSession, error) {
 	if limit < 0 {
 		return nil, fmt.Errorf("max_requests must be >= 0")
 	}
-	client, err := New(c.token, c.baseURL, c.perPage, WithRequestBudget(limit))
+	client, err := New(c.token, c.baseURL, c.perPage, WithRequestBudget(limit), withRateRegistry(c.rates))
 	if err != nil {
 		return nil, err
 	}
@@ -58,14 +61,35 @@ func (s *prSession) do(category string, call func() error) error {
 func (s *prSession) cost() model.PRCostReport {
 	out := s.counts
 	out.Consumed = s.client.budget.Consumed()
+	r := s.client.Cost()
 	if s.client.budget.QuotaSeen() {
-		r := s.client.Cost()
 		out.Quota = &model.PRQuota{Limit: r.QuotaLimit, Remaining: r.QuotaRemaining, Reset: r.QuotaResetsAt}
+	}
+	if r.SearchQuotaLimit != nil && r.SearchQuotaRemaining != nil && r.SearchQuotaResetsAt != nil {
+		out.SearchQuota = &model.PRQuota{Limit: *r.SearchQuotaLimit, Remaining: *r.SearchQuotaRemaining, Reset: *r.SearchQuotaResetsAt}
 	}
 	return out
 }
 func (s *prSession) note(kind, reason, repo string, number int) {
-	s.disclosures = append(s.disclosures, model.PRDisclosure{Kind: kind, Reason: reason, NextAction: prNextAction(kind), Repo: repo, Number: number})
+	next := prNextAction(kind)
+	if s.inbox {
+		next = prInboxNextAction(kind)
+	}
+	s.disclosures = append(s.disclosures, model.PRDisclosure{Kind: kind, Reason: reason, NextAction: next, Repo: repo, Number: number})
+}
+
+// prInboxNextAction overrides the guidance that assumes repository listing or
+// a target change can help; the inbox searches in every scope.
+func prInboxNextAction(kind string) string {
+	switch kind {
+	case "search-capped":
+		return "Narrow the targets (repos or org) so each relationship search stays under 1,000 candidates."
+	case "search-incomplete":
+		return "Retry the query, or narrow the targets so each search returns fewer candidates."
+	case "reasons-incomplete":
+		return "Retry the query, raising max_requests if the request ceiling was reached; for an unreadable PR, check access to it and whether the review request is direct."
+	}
+	return prNextAction(kind)
 }
 
 // prNextAction keeps recovery guidance in the structured field rather than in
@@ -74,13 +98,14 @@ func (s *prSession) note(kind, reason, repo string, number int) {
 func prNextAction(kind string) string {
 	switch kind {
 	case "request-budget":
-		return "Raise max_requests or narrow the targets, then re-run."
+		return "Raise max_requests (--max-requests on the CLI), narrow the targets (for windowed PR activity, also the window), or, for windowed PR activity by one author, use search scope with an org, then re-run."
 	case "result-limit":
 		return "Raise max_prs or narrow the targets to collect the remaining PRs."
 	case "search-capped":
-		return "Use repos or org scope, or split the window into shorter ranges."
+		// Org scope discovers through search too; only repos scope lists.
+		return "Use repos scope, or split the window into shorter ranges."
 	case "search-incomplete":
-		return "Retry the query, or use repos/org listing for complete discovery."
+		return "Retry the query, or use repos scope, which lists repositories for complete discovery."
 	case "pagination-limit":
 		return "Narrow the targets; the provider offered more pages than sting follows."
 	case "repo-skipped":
@@ -147,11 +172,17 @@ func prErrorReason(err error) string {
 	var rl *github.RateLimitError
 	var ab *github.AbuseRateLimitError
 	if errors.As(err, &rl) || errors.As(err, &ab) {
+		if retry := rateLimitRetry(err); retry != "" {
+			return "GitHub " + rateLimitResource(err) + "rate limit; " + retry
+		}
 		return "GitHub rate limit; retry after the provider reset"
 	}
 	var er *github.ErrorResponse
 	if errors.As(err, &er) && er.Response != nil {
 		if isRateLimited(er) {
+			if retry := rateLimitRetry(err); retry != "" {
+				return "GitHub rate limit; " + retry
+			}
 			return "GitHub rate limit; retry later"
 		}
 		return fmt.Sprintf("GitHub HTTP %d; check target access and dedicated credentials", er.Response.StatusCode)

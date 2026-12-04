@@ -100,23 +100,18 @@ func runAuthGitLab(cmd *cobra.Command, _ []string) error {
 			return fmt.Errorf("no token provided on stdin")
 		}
 
-		store, err := credentialStoreForStorage(authGitLabInsecure)
-		if err != nil {
-			return fmt.Errorf("initialize credential store: %w", err)
-		}
-
 		cred := credentials.Token{
 			Type:        credentials.TokenTypePAT,
 			AccessToken: token,
 		}
 
-		usedInsecure, err := store.Save(cmd.Context(), provider, hostname, cred, false)
+		usedInsecure, err := saveCredential(cmd, provider, hostname, cred, authGitLabInsecure)
 		if err != nil {
-			return fmt.Errorf("failed to store GitLab token: %w", err)
+			return err
 		}
 
 		if usedInsecure {
-			fmt.Fprintf(cmd.OutOrStdout(), "✓ GitLab token stored (insecure fallback).\n")
+			fmt.Fprintf(cmd.OutOrStdout(), "✓ GitLab token stored in plaintext hosts.yml (insecure).\n")
 		} else {
 			fmt.Fprintf(cmd.OutOrStdout(), "✓ GitLab token stored in system keyring.\n")
 		}
@@ -233,20 +228,15 @@ See docs/oauth-app-registration.md for the exact settings (you must enable "Devi
 	username := fetchGitLabUsername(baseURL, tok.Token)
 
 	// Save the OAuth token (mirrors GitHub flow UX and storage behavior)
-	store, err := credentialStoreForStorage(authGitLabInsecure)
-	if err != nil {
-		return fmt.Errorf("initialize credential store: %w", err)
-	}
-
 	cred := credentials.Token{
 		Type:        credentials.TokenTypeOAuth,
 		AccessToken: tok.Token,
 		Username:    username,
 	}
 
-	usedInsecure, err := store.Save(cmd.Context(), provider, hostname, cred, false)
+	usedInsecure, err := saveCredential(cmd, provider, hostname, cred, authGitLabInsecure)
 	if err != nil {
-		return fmt.Errorf("failed to store GitLab token: %w", err)
+		return err
 	}
 
 	fmt.Fprintln(cmd.OutOrStdout())

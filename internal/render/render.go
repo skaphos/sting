@@ -105,6 +105,21 @@ func toMarkdown(r model.Result) string {
 		return b.String()
 	}
 
+	// A partial-detail disclosure counts its complete prefix in result order,
+	// so regrouping would put commits without detail ahead of ones the
+	// disclosure names as complete. List them in result order instead, each
+	// labelled with its repository, so "the first k commits" are the first k
+	// lines a reader sees.
+	if hasDisclosureKind(r, model.DisclosureEnrichmentPartial) {
+		b.WriteString("## Commits (result order)\n\n")
+		for _, c := range r.Commits {
+			writeCommit(&b, c, true)
+		}
+		b.WriteString("\n")
+		writeResultCostAndDisclosures(&b, r)
+		return b.String()
+	}
+
 	// Group by repository, repos and commits each newest-first.
 	byRepo := map[string][]model.Commit{}
 	for _, c := range r.Commits {
@@ -123,39 +138,60 @@ func toMarkdown(r model.Result) string {
 		})
 		fmt.Fprintf(&b, "## %s\n\n", repo)
 		for _, c := range commits {
-			sha := c.SHA
-			if len(sha) > 7 {
-				sha = sha[:7]
-			}
-			fmt.Fprintf(&b, "- %s %s — %s",
-				codeSpan(sha), c.Date.UTC().Format("2006-01-02"), c.Summary())
-			if !c.CommitterDate.IsZero() && !c.CommitterDate.Equal(c.Date) {
-				fmt.Fprintf(&b, " [committed: %s]", c.CommitterDate.UTC().Format("2006-01-02T15:04:05Z"))
-			}
-			if c.WindowDateBasis != "" {
-				fmt.Fprintf(&b, " [window: %s date]", c.WindowDateBasis)
-			}
-			// Flag commits discovered on an open PR branch: they are unmerged
-			// evidence, so the source matters for an auditor reading the report.
-			if strings.HasPrefix(c.Source, "pull/") {
-				fmt.Fprintf(&b, " [%s]", c.Source)
-			}
-			if c.Additions != 0 || c.Deletions != 0 {
-				fmt.Fprintf(&b, " (+%d/-%d", c.Additions, c.Deletions)
-				if c.Changes != 0 {
-					fmt.Fprintf(&b, ", %d lines", c.Changes)
-				}
-				b.WriteString(")")
-			}
-			b.WriteString("\n")
-			for _, f := range c.Files {
-				writeFileChange(&b, f)
-			}
+			writeCommit(&b, c, false)
 		}
 		b.WriteString("\n")
 	}
 	writeResultCostAndDisclosures(&b, r)
 	return b.String()
+}
+
+// hasDisclosureKind reports whether r carries a disclosure of the given kind.
+func hasDisclosureKind(r model.Result, kind string) bool {
+	for _, d := range r.Disclosures {
+		if d.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// writeCommit writes one commit line and its file changes, prefixed with the
+// repository when withRepo is set (the result-order listing has no repository
+// headings).
+func writeCommit(b *strings.Builder, c model.Commit, withRepo bool) {
+	sha := c.SHA
+	if len(sha) > 7 {
+		sha = sha[:7]
+	}
+	b.WriteString("- ")
+	if withRepo {
+		fmt.Fprintf(b, "%s ", codeSpan(c.Repo))
+	}
+	fmt.Fprintf(b, "%s %s — %s",
+		codeSpan(sha), c.Date.UTC().Format("2006-01-02"), c.Summary())
+	if !c.CommitterDate.IsZero() && !c.CommitterDate.Equal(c.Date) {
+		fmt.Fprintf(b, " [committed: %s]", c.CommitterDate.UTC().Format("2006-01-02T15:04:05Z"))
+	}
+	if c.WindowDateBasis != "" {
+		fmt.Fprintf(b, " [window: %s date]", c.WindowDateBasis)
+	}
+	// Flag commits discovered on an open PR branch: they are unmerged
+	// evidence, so the source matters for an auditor reading the report.
+	if strings.HasPrefix(c.Source, "pull/") {
+		fmt.Fprintf(b, " [%s]", c.Source)
+	}
+	if c.Additions != 0 || c.Deletions != 0 {
+		fmt.Fprintf(b, " (+%d/-%d", c.Additions, c.Deletions)
+		if c.Changes != 0 {
+			fmt.Fprintf(b, ", %d lines", c.Changes)
+		}
+		b.WriteString(")")
+	}
+	b.WriteString("\n")
+	for _, f := range c.Files {
+		writeFileChange(b, f)
+	}
 }
 
 func writeResultCostAndDisclosures(b *strings.Builder, r model.Result) {

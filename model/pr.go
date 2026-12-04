@@ -154,6 +154,9 @@ type PRCostReport struct {
 	DiscoveryRequests int      `json:"discovery_requests"`
 	HistoryRequests   int      `json:"history_requests"`
 	Quota             *PRQuota `json:"quota,omitempty"`
+	// SearchQuota is GitHub's separate search-resource quota. It is nil, and so
+	// omitted, until a search response was observed; an observed zero is kept.
+	SearchQuota *PRQuota `json:"search_quota,omitempty"`
 }
 
 // PRResult is the versioned activity evidence envelope, including partial failures.

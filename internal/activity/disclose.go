@@ -165,7 +165,7 @@ func BudgetBounded(consumed, ceiling int) model.Disclosure {
 		Kind: model.DisclosureBudgetBounded,
 		Reason: fmt.Sprintf("The request ceiling of %d was reached after %d requests, so gathering "+
 			"stopped early. What had been collected is reported.", ceiling, consumed),
-		NextAction: "Raise --max-requests, or narrow the window to fit the current ceiling.",
+		NextAction: "Raise max_requests (--max-requests on the CLI) or narrow the window to fit the ceiling.",
 	}
 }
 
@@ -194,7 +194,26 @@ func EnrichmentPartial(delivered, requested int) model.Disclosure {
 		Reason: fmt.Sprintf("Per-commit detail was requested for %d commits but only %d could be "+
 			"fully fetched before gathering stopped. Paths touched only by the remaining "+
 			"commits carry inferred attribution at best.", requested, delivered),
-		NextAction: "Retry after resolving the stop; raise --max-requests if the request ceiling was reached.",
+		NextAction: "Retry after resolving the stop; raise max_requests (--max-requests on the CLI) if the request ceiling was reached.",
+	}
+}
+
+// CommitDetailPartial reports that the request ceiling was reached before
+// every commit's requested per-commit detail (stats, files or diffs) was
+// fetched. complete is the length of the prefix, in result order, that is
+// guaranteed to carry all of it; commits after that prefix may carry complete,
+// partial or no detail. Commit results carry no per-commit enrichment marker,
+// so this is how a reader tells an unenriched commit from one that changed
+// nothing.
+func CommitDetailPartial(complete, total int) model.Disclosure {
+	return model.Disclosure{
+		Kind: model.DisclosureEnrichmentPartial,
+		Reason: fmt.Sprintf("Complete detail for the first %d of %d commits: the request ceiling was reached, "+
+			"so the requested detail is guaranteed only for the first %d commits in result order "+
+			"(diffs there are still subject to the patch size limit). Later commits may carry complete, "+
+			"partial or no detail; treat missing detail on them as unknown, not as an empty change.",
+			complete, total, complete),
+		NextAction: "Raise --max-requests, or lower --max-commits or narrow the window so detail fits the ceiling.",
 	}
 }
 

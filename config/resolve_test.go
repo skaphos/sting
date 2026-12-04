@@ -168,13 +168,14 @@ func TestResolveAcceptsValidGitHubAuthors(t *testing.T) {
 
 // TestResolveGitLabSkipsGitHubValidation confirms GitLab values are not subject
 // to the GitHub charset: GitLab authors are free text and its client
-// URL-encodes them, so a spaced author must pass through unchanged.
+// URL-encodes them, so a spaced author must pass through unchanged. Project paths are
+// validated separately (see TestResolveRejectsUnsafeRepoIdentifiers).
 func TestResolveGitLabSkipsGitHubValidation(t *testing.T) {
 	q, err := Default().Resolve(Request{
 		Provider: "gitlab",
 		Author:   "John Doe",
 		Scope:    "repos",
-		Repos:    []string{"group/sub group/proj"},
+		Repos:    []string{"group/sub-group/proj"},
 	}, time.Now())
 	if err != nil {
 		t.Fatalf("Resolve(gitlab, spaced author/repo): %v", err)
