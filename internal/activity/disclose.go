@@ -9,6 +9,7 @@ package activity
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/skaphos/sting/model"
 )
@@ -213,5 +214,22 @@ func CommitDetailPartial(complete, total int) model.Disclosure {
 			"partial or no detail; treat missing detail on them as unknown, not as an empty change.",
 			complete, total, complete),
 		NextAction: "Raise --max-requests, or lower --max-commits or narrow the window so detail fits the ceiling.",
+	}
+}
+
+// DormantReposSkipped reports that an org-scope commit scan left repositories
+// unscanned because their last push predates the window. It is a stated bound,
+// not a failure: a commit is normally pushed after it is made, so such a
+// repository holds no in-window commits unless a commit carries a date later
+// than the push that delivered it.
+func DormantReposSkipped(count int, cutoff time.Time) model.Disclosure {
+	return model.Disclosure{
+		Kind: model.DisclosureDormantReposSkipped,
+		Reason: fmt.Sprintf("%d repositories last pushed before %s were not scanned, because a "+
+			"commit inside the window is normally pushed after the window opens. A commit "+
+			"dated later than the push that delivered it (for example from a skewed clock) "+
+			"would be missed in one of them.",
+			count, cutoff.UTC().Format(time.RFC3339)),
+		NextAction: "To rule that out for a specific repository, query it with the repos scope.",
 	}
 }
