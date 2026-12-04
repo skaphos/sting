@@ -334,7 +334,7 @@ sting --author mfacenet --window 7d
 # JSON for piping into other tools.
 sting --author mfacenet --window 7d -o json
 
-# Within specific repos (most complete; works on private repos with a token).
+# Within specific repos (works on private repos with a token).
 sting --author mfacenet --scope repos --repos skaphos/sting,skaphos/other
 
 # Across every repo in an org.
@@ -498,8 +498,8 @@ commits omitted by the provider. See the
 | provider | scope    | how it finds commits                                             | notes                                               |
 |----------|----------|------------------------------------------------------------------|-----------------------------------------------------|
 | GitHub   | `search` | GitHub commit search by `author:` (or `author-email:` for emails) | global (public-only) unless scoped; 1000-result cap |
-| GitHub   | `repos`  | lists commits in each `owner/repo` you name, filtered by author  | most complete; supports private repos with a token  |
-| GitHub   | `org`    | enumerates an org's repos, then lists commits in each            | needs org read access for private repos             |
+| GitHub   | `repos`  | lists commits in each `owner/repo` you name, filtered by author  | 1+ request per repo; private repos with a token     |
+| GitHub   | `org`    | enumerates an org's repos, then lists commits in each            | 1+ request per recently pushed repo; needs org read |
 | GitLab   | `repos`  | lists commits in each `group/project` or project ID              | supports nested group paths; GitLab search not used |
 | GitLab   | `org`    | treats `org` as a GitLab group and includes subgroup projects     | needs group/project read access for private data    |
 
@@ -570,10 +570,15 @@ Two requirements for any private-org result:
 - **Indexing** — commit search only covers default branches and skips commits
   attributed to an email not linked to the GitHub account.
 
-For the **most complete** private-org coverage (not limited by the search
-index), prefer `--scope org --org Alaska-Airlines-Shared`, which lists commits
-per repo directly. `search --org` is faster (one query vs. per-repo listings)
-but subject to the indexing caveats above.
+On GitHub, for one author's default-branch work in an org, start with
+`--scope search --org acme`: it costs roughly 1-10 requests (up to 1000 matches)
+but is subject to the indexing caveats above and never sees unmerged PR-branch
+work. GitLab has no search scope. When search reports incomplete or capped
+results, on GitLab, or when you need `--prs`, use `--scope org --org
+acme`, which lists commits per repo directly and costs at least one request per
+repo pushed inside the window (more with `--prs`). If a run stops at the
+request ceiling, raise `--max-requests` (MCP: `max_requests`) or narrow the
+window; on GitHub without `--prs`, search scope with an org also helps.
 
 ### Time window
 
