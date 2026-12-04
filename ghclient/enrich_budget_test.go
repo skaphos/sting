@@ -28,6 +28,7 @@ type detailTransport struct {
 	filePages   int
 	filePagesOf map[int]int
 	failDetail  bool
+	failPage    int // when > 0, detail requests for this page fail with a 500
 	redirect    bool
 
 	mu      sync.Mutex
@@ -63,7 +64,7 @@ func (d *detailTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		d.mu.Lock()
 		d.details++
 		d.mu.Unlock()
-		if d.failDetail {
+		if d.failDetail || (d.failPage > 0 && page == d.failPage) {
 			status = http.StatusInternalServerError
 			body = `{"message":"boom"}`
 			break
@@ -82,7 +83,8 @@ func (d *detailTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		var idx int
 		_, _ = fmt.Sscanf(sha, "sha%d", &idx)
 		body = fmt.Sprintf(`{"sha":%q,"stats":{"additions":%d,"deletions":0,"total":%d},`+
-			`"files":[{"filename":"%s-p%d.go","status":"modified"}]}`, sha, idx+1, idx+1, sha, page)
+			`"files":[{"filename":"%s-p%d.go","status":"modified","patch":"@@ -1 +1 @@\n-a\n+b"}]}`,
+			sha, idx+1, idx+1, sha, page)
 		pages := d.filePages
 		if v, ok := d.filePagesOf[idx]; ok {
 			pages = v
@@ -386,6 +388,68 @@ func TestEnrichDetailsMixedPaginationReportsOnlyTheCompletePrefix(t *testing.T) 
 	}
 	if !strings.Contains(d.Reason, "complete, partial or no detail") {
 		t.Errorf("disclosure must allow later commits to be complete: %q", d.Reason)
+	}
+}
+
+// TestEnrichDetailsKeepsFirstPageOnLaterPageFailure: page 1 of the commit's
+// detail supplies files and patches and page 2 fails with a server error.
+// With or without a ceiling, the page-1 detail survives, the result is marked
+// truncated, the provider error surfaces, and it is not disclosed as a budget
+// stop.
+func TestEnrichDetailsKeepsFirstPageOnLaterPageFailure(t *testing.T) {
+	for _, ceiling := range []int{0, 50} {
+		t.Run(fmt.Sprintf("ceiling=%d", ceiling), func(t *testing.T) {
+			tr := &detailTransport{n: 1, perPage: 100, filePages: 2, failPage: 2}
+			c := budgetedQueryClient(tr, 100, ceiling)
+			q := authorQuery(model.ScopeSearch)
+			q.IncludeDiffs = true
+
+			res, err := c.Collect(context.Background(), q)
+			if err == nil {
+				t.Fatal("expected the page-2 failure to surface as an error")
+			}
+			if !res.Truncated || res.Count != 1 {
+				t.Fatalf("Truncated = %v, Count = %d; want the commit kept and marked incomplete", res.Truncated, res.Count)
+			}
+			cm := res.Commits[0]
+			if cm.Additions != 1 {
+				t.Errorf("Additions = %d, want the page-1 stats kept", cm.Additions)
+			}
+			if len(cm.Files) != 1 || cm.Files[0].Path != "sha0-p1.go" || cm.Files[0].Patch == "" {
+				t.Errorf("Files = %+v, want the page-1 file with its patch", cm.Files)
+			}
+			if hasDisclosure(res.Disclosures, model.DisclosureBudgetBounded) {
+				t.Errorf("a provider failure must not be disclosed as a budget stop: %+v", res.Disclosures)
+			}
+		})
+	}
+}
+
+// TestFetchDetailsReleasesRawFilesOncePaginationEnds: the raw provider files
+// (patches included, even when only --files was asked for) are held only while
+// another page is outstanding, not for the rest of the enrichment.
+func TestFetchDetailsReleasesRawFilesOncePaginationEnds(t *testing.T) {
+	tr := &detailTransport{n: 1, perPage: 100, filePages: 2}
+	c := budgetedQueryClient(tr, 100, 0)
+	q := authorQuery(model.ScopeSearch)
+	q.IncludeFiles = true
+	cm := model.Commit{SHA: "sha0", Repo: "skaphos/sting"}
+	var st detailState
+
+	if err := c.fetchDetails(context.Background(), &cm, q, &st, true, false); err != nil {
+		t.Fatalf("first page: %v", err)
+	}
+	if st.next != 2 || len(st.files) != 1 {
+		t.Fatalf("after page 1: next = %d, %d raw files; want page 2 due and page 1 held", st.next, len(st.files))
+	}
+	if err := c.fetchDetails(context.Background(), &cm, q, &st, false, false); err != nil {
+		t.Fatalf("second page: %v", err)
+	}
+	if st.files != nil {
+		t.Errorf("raw files still held after the last page: %d", len(st.files))
+	}
+	if len(cm.Files) != 2 {
+		t.Errorf("commit has %d files, want both pages", len(cm.Files))
 	}
 }
 

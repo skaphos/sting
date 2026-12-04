@@ -360,7 +360,9 @@ GitHub, when per-commit detail (`--stats`, `--files`, `--diffs`) is requested
 and the ceiling is reached before every commit's detail is fetched, detail is
 fetched in result order and an `enrichment-partial` disclosure states how many
 leading commits are guaranteed complete ("complete detail for the first k of n
-commits"); later commits may carry complete, partial or no detail. GitLab
+commits"); later commits may carry complete, partial or no detail. Markdown
+then lists commits in that result order, each labelled with its repository,
+instead of grouping them by repository. GitLab
 reports only the `budget-bounded` disclosure in that case. If a
 provider fails after gathering has begun, sting emits the partial evidence and
 still reports the provider error; it does not replace gathered commits with an

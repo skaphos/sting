@@ -860,8 +860,9 @@ func completePrefix(states []detailState) int {
 }
 
 // detailState carries one commit's detail pagination between fetchDetails
-// calls: the raw files gathered so far, the next page to fetch (0 once the
-// last page is in), and how many pages have been fetched.
+// calls: the raw files gathered so far (released once no page is outstanding),
+// the next page to fetch (0 once the last page is in), and how many pages have
+// been fetched.
 type detailState struct {
 	files []*github.CommitFile
 	next  int
@@ -882,6 +883,11 @@ func (c *Client) fetchDetails(ctx context.Context, cm *model.Commit, q model.Que
 	defer func() {
 		if needFiles {
 			cm.Files = githubFiles(st.files, q)
+		}
+		// The raw files carry every provider patch, even ones the query
+		// never returns; hold them only while another page is still due.
+		if st.next == 0 {
+			st.files = nil
 		}
 		if cm.Changes == 0 && (cm.Additions != 0 || cm.Deletions != 0) {
 			cm.Changes = cm.Additions + cm.Deletions
