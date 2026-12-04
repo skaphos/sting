@@ -18,13 +18,13 @@
       "environmentVariables": [
         {
           "name": "STING_TOKEN",
-          "description": "GitHub personal access token with read-only repository scope. sting uses its own token rather than reading GITHUB_TOKEN.",
+          "description": "GitHub personal access token. Recommended: a fine-grained token with read-only Metadata, Contents, and Pull requests repository permissions (a classic token needs the repo scope for private repositories, which also grants write access that sting never uses). sting uses its own token rather than reading GITHUB_TOKEN.",
           "isRequired": false,
           "isSecret": true
         },
         {
           "name": "STING_GITLAB_TOKEN",
-          "description": "GitLab personal access token with read-only scope. sting uses its own token rather than reading GITLAB_TOKEN.",
+          "description": "GitLab personal access token; the read_api scope is sufficient. sting uses its own token rather than reading GITLAB_TOKEN.",
           "isRequired": false,
           "isSecret": true
         }

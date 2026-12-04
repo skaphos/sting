@@ -12,8 +12,10 @@
 provider: github               # github | gitlab
 
 # Dedicated GitHub PAT for sting. Kept separate from the ambient GITHUB_TOKEN so
-# this read-only token does not collide with other tools' credentials. A
-# classic PAT needs no scopes for public repos; add `repo` (read) for private.
+# this token does not collide with other tools' credentials. A classic PAT needs
+# no scopes for public repos; for private repos it needs `repo`, which also
+# grants write access sting never uses. Prefer a fine-grained PAT with read-only
+# Metadata, Contents, and Pull requests permissions.
 token: ""
 
 # GitHub Enterprise API root; empty means public github.com. Must be https
