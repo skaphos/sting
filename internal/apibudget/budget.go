@@ -106,6 +106,21 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.meteredRoundTrip(req)
 }
 
+// Admit reports, without consuming budget, whether req would be refused for
+// exceeding the ceiling. Unmetered requests are always admitted. A layer
+// above uses it to fail fast instead of waiting for a request that cannot be
+// paid for; RoundTrip still enforces the ceiling, since concurrent requests
+// may spend it between the two.
+func (t *Transport) Admit(req *http.Request) error {
+	if t.ceiling <= 0 || isUnmetered(req.Context()) {
+		return nil
+	}
+	if t.consumed.Load() >= int64(t.ceiling) {
+		return ErrBudgetExceeded
+	}
+	return nil
+}
+
 func (t *Transport) meteredRoundTrip(req *http.Request) (*http.Response, error) {
 	// Reserve capacity before dispatching. On overshoot the reservation is
 	// returned, so a rejected request costs nothing and the reported count

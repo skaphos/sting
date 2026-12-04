@@ -439,6 +439,12 @@ func launch(t *testing.T, rt http.RoundTripper, g *gate, path string) <-chan err
 	if err != nil {
 		t.Fatal(err)
 	}
+	return launchReq(t, rt, g, req)
+}
+
+func launchReq(t *testing.T, rt http.RoundTripper, g *gate, req *http.Request) <-chan error {
+	t.Helper()
+	path := req.URL.Path
 	done := make(chan error, 1)
 	go func() {
 		resp, err := rt.RoundTrip(req)
@@ -687,26 +693,53 @@ func TestCanceledRequestNotReportedAsRefusal(t *testing.T) {
 }
 
 func TestForcedSendRechecksHold(t *testing.T) {
-	reset := epoch.Add(time.Hour)
-	cases := map[string]*http.Response{
-		"exhausted until reset": respond(http.StatusOK, coreHeaders(0, reset)),
-		"secondary limit":       respond(http.StatusForbidden, map[string]string{"Retry-After": "600"}),
+	hour, soon := epoch.Add(time.Hour), epoch.Add(30*time.Second)
+	cases := map[string]struct {
+		reset time.Time
+		last  *http.Response
+		// alsoB keeps a second request in flight, so the quota stays only
+		// speculatively held and the pause from a's answer is the sole
+		// confirmed hold.
+		alsoB bool
+	}{
+		"exhausted until reset": {hour, respond(http.StatusOK, coreHeaders(0, hour)), false},
+		"secondary limit":       {hour, respond(http.StatusForbidden, map[string]string{"Retry-After": "600"}), false},
+		// Confirmed holds shorter than MaxWait are not bypassed either: only
+		// the speculative wait on in-flight answers is.
+		"exhausted shortly":     {soon, respond(http.StatusOK, coreHeaders(0, soon)), false},
+		"short secondary limit": {hour, respond(http.StatusForbidden, map[string]string{"Retry-After": "5"}), true},
 	}
-	for name, last := range cases {
+	for name, tc := range cases {
+		last := tc.last
 		t.Run(name, func(t *testing.T) {
 			clock := newFakeClock()
-			g := newGate("/repos/acme/prime", "/repos/acme/a")
+			g := newGate("/repos/acme/prime", "/repos/acme/a", "/repos/acme/b")
 			gov := NewRegistry(clock).Governor("k")
 			rt := gov.Transport(g, 0)
-			g.answer("/repos/acme/prime", respond(http.StatusOK, coreHeaders(1, reset)))
+			quota, sent := 1, 2
+			if tc.alsoB {
+				quota, sent = 2, 3
+			}
+			g.answer("/repos/acme/prime", respond(http.StatusOK, coreHeaders(quota, tc.reset)))
 			if _, err := get(t, rt, context.Background(), "/repos/acme/prime"); err != nil {
 				t.Fatal(err)
 			}
 			<-g.arrived
+			var b <-chan error
+			if tc.alsoB {
+				b = launch(t, rt, g, "/repos/acme/b")
+			}
 
-			a := launch(t, rt, g, "/repos/acme/a")
-			// c waits behind a; during its last brief wait a's answer reports
-			// a hold far beyond MaxWait, so c must be refused, not sent.
+			// a's body cannot be replayed, so a rate-limited answer is handed
+			// back rather than retried; only c sleeps on the fake clock.
+			req, err := http.NewRequest(http.MethodPost, "https://api.example.test/repos/acme/a",
+				io.NopCloser(strings.NewReader("q")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := launchReq(t, rt, g, req)
+			// c waits behind a; during its last brief wait a's answer
+			// confirms a hold, so c must be refused, not sent.
 			sleeps := 0
 			clock.onSleep = func() {
 				sleeps++
@@ -724,14 +757,139 @@ func TestForcedSendRechecksHold(t *testing.T) {
 			if sleeps != maxWaitRounds {
 				t.Errorf("sleeps = %d, want %d", sleeps, maxWaitRounds)
 			}
-			if g.count() != 2 {
-				t.Errorf("requests = %d, want 2: c must not be sent", g.count())
+			if g.count() != sent {
+				t.Errorf("requests = %d, want %d: c must not be sent", g.count(), sent)
+			}
+			if b != nil {
+				g.answer("/repos/acme/b", respond(http.StatusOK, coreHeaders(0, tc.reset)))
+				if err := <-b; err != nil {
+					t.Fatal(err)
+				}
 			}
 			gov.mu.Lock()
 			pending := gov.resources["core"].pending
 			gov.mu.Unlock()
 			if pending != 0 {
 				t.Errorf("pending = %d, want 0: the refusal must hold no reservation", pending)
+			}
+		})
+	}
+}
+
+func TestRetryAfterOnOtherStatusIsNotAPause(t *testing.T) {
+	clock := newFakeClock()
+	s := &stub{reply: func(n int, _ *http.Request) *http.Response {
+		if n == 1 {
+			return respond(http.StatusServiceUnavailable, map[string]string{"Retry-After": "120"})
+		}
+		return respond(http.StatusOK, nil)
+	}}
+	rt := NewRegistry(clock).Governor("k").Transport(s, 0)
+	if resp, err := get(t, rt, context.Background(), "/repos/acme/a"); err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("resp=%v err=%v, want the provider's 503 handed back", resp, err)
+	}
+	for _, path := range []string{"/repos/acme/b", "/search/issues"} {
+		if resp, err := get(t, rt, context.Background(), path); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: resp=%v err=%v, want it sent: a 503 is not a rate limit", path, resp, err)
+		}
+	}
+	if s.count() != 3 || len(clock.slept()) != 0 {
+		t.Errorf("requests=%d sleeps=%v, want 3 requests and no wait", s.count(), clock.slept())
+	}
+}
+
+func TestBudgetStopBeforeWaiting(t *testing.T) {
+	cases := map[string]time.Time{
+		"short hold": epoch.Add(20 * time.Second),
+		"long hold":  epoch.Add(time.Hour),
+	}
+	for name, reset := range cases {
+		t.Run(name, func(t *testing.T) {
+			clock := newFakeClock()
+			s := &stub{reply: func(int, *http.Request) *http.Response {
+				return respond(http.StatusOK, coreHeaders(0, reset))
+			}}
+			budget := apibudget.NewTransport(s, 1)
+			rt := NewRegistry(clock).Governor("k").Transport(budget, 0)
+			if _, err := get(t, rt, context.Background(), "/repos/acme/a"); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := get(t, rt, context.Background(), "/repos/acme/b")
+			if !errors.Is(err, apibudget.ErrBudgetExceeded) || resp != nil {
+				t.Fatalf("resp=%v err=%v, want the budget stop, not a rate-limit wait or refusal", resp, err)
+			}
+			if got := clock.slept(); len(got) != 0 {
+				t.Errorf("sleeps = %v, want none for a request the budget cannot pay for", got)
+			}
+			// An unmetered request is not stopped by the spent budget; it
+			// still waits on the quota hold like any other.
+			if name == "short hold" {
+				resp, err := get(t, rt, apibudget.Unmetered(context.Background()), "/repos/acme/c")
+				if err != nil || resp.StatusCode != http.StatusOK {
+					t.Fatalf("unmetered: resp=%v err=%v, want it sent", resp, err)
+				}
+			}
+		})
+	}
+}
+
+// trackedBody records whether it was closed.
+type trackedBody struct {
+	io.Reader
+	mu     sync.Mutex
+	closed bool
+}
+
+func (b *trackedBody) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	return nil
+}
+
+func (b *trackedBody) isClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
+func TestUnsentRequestBodyClosed(t *testing.T) {
+	exhausted := func(int, *http.Request) *http.Response {
+		return respond(http.StatusOK, coreHeaders(0, epoch.Add(time.Hour)))
+	}
+	cases := map[string]struct {
+		ceiling int
+		ctx     func() context.Context
+	}{
+		"refusal": {ctx: context.Background},
+		"canceled": {ctx: func() context.Context {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx
+		}},
+		"budget stop": {ceiling: 1, ctx: context.Background},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := &stub{reply: exhausted}
+			rt := NewRegistry(newFakeClock()).Governor("k").Transport(apibudget.NewTransport(s, tc.ceiling), 0)
+			if _, err := get(t, rt, context.Background(), "/repos/acme/a"); err != nil {
+				t.Fatal(err)
+			}
+			body := &trackedBody{Reader: strings.NewReader("q")}
+			req, err := http.NewRequestWithContext(tc.ctx(), http.MethodPost, "https://api.example.test/repos/acme/b", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, _ := rt.RoundTrip(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if s.count() != 1 {
+				t.Fatalf("requests = %d, want b unsent", s.count())
+			}
+			if !body.isClosed() {
+				t.Error("an unsent request's body must be closed")
 			}
 		})
 	}

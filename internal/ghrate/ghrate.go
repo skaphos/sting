@@ -178,9 +178,13 @@ const (
 type hold struct {
 	wait      time.Duration
 	secondary bool
-	resource  string
-	limit     int
-	reset     time.Time
+	// speculative marks a hold that only waits for in-flight requests to be
+	// answered: GitHub has not reported a limit, so it may be bypassed after
+	// the bounded rounds. Every other hold is confirmed by GitHub's headers.
+	speculative bool
+	resource    string
+	limit       int
+	reset       time.Time
 }
 
 // reserve reports how long a request against resource must wait. When it may
@@ -199,15 +203,15 @@ func (g *Governor) reserve(resource string) (hold, reservation, bool) {
 }
 
 // take reserves quota for a request that has waited its bounded rounds and is
-// sent despite a short remaining hold. A hold longer than MaxWait (learned
-// while it waited, say from an in-flight response) still refuses it, and no
-// reservation is taken then.
+// sent despite a speculative hold. A confirmed hold (exhausted quota or a
+// secondary-limit pause, possibly learned while it waited from an in-flight
+// response) still refuses it, and no reservation is taken then.
 func (g *Governor) take(resource string) (hold, reservation, bool) {
 	now := g.clock.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	h := g.holdLocked(resource, now)
-	if h.wait > MaxWait {
+	if h.wait > 0 && !h.speculative {
 		return h, reservation{}, false
 	}
 	return h, g.takeLocked(resource), true
@@ -231,9 +235,10 @@ func (g *Governor) holdLocked(resource string, now time.Time) hold {
 			// The quota left is spoken for by requests still in flight. Their
 			// answers settle whether any is really left, so wait briefly for
 			// them rather than sending a request that may be rejected, or
-			// refusing one that may yet succeed.
-			if d := min(minBackoff, st.reset.Sub(now)); d > h.wait {
-				h.wait, h.secondary = d, false
+			// refusing one that may yet succeed. A confirmed pause, if any,
+			// is waited out first.
+			if h.wait <= 0 {
+				h.wait, h.speculative = min(minBackoff, st.reset.Sub(now)), true
 			}
 		}
 	}
@@ -282,7 +287,8 @@ func failed(err error) outcome {
 // returns the resource the response was charged to, which GitHub names in
 // X-RateLimit-Resource; the path-based guess is only a fallback for servers
 // that omit the header.
-func (g *Governor) observe(res reservation, h http.Header) string {
+func (g *Governor) observe(res reservation, resp *http.Response) string {
+	h := resp.Header
 	resource := res.resource
 	if named := strings.ToLower(strings.TrimSpace(h.Get("X-RateLimit-Resource"))); named != "" {
 		resource = named
@@ -290,7 +296,11 @@ func (g *Governor) observe(res reservation, h http.Header) string {
 	now := g.clock.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if d, ok := retryAfter(h); ok {
+	// Only a rate-limit rejection (403 or 429, the statuses go-github also
+	// requires for its rate-limit errors) pauses the whole credential. A
+	// Retry-After on anything else, such as a 503 during maintenance, is
+	// about that response alone.
+	if d, ok := retryAfter(h); ok && rateLimitStatus(resp.StatusCode) {
 		if until := now.Add(d); until.After(g.pausedUntil) {
 			g.pausedUntil = until
 		}
@@ -346,6 +356,15 @@ func (g *Governor) Transport(next http.RoundTripper, attemptTimeout time.Duratio
 	return &transport{gov: g, next: next, attemptTimeout: attemptTimeout}
 }
 
+// Admitter is implemented by a transport below the governor that can refuse a
+// request before dispatch, such as the request budget. Admit reports, without
+// consuming anything, whether req would be refused; the governor asks before
+// it waits, so a request that cannot be paid for fails at once with the
+// refusal rather than waiting or being reported as rate limited.
+type Admitter interface {
+	Admit(req *http.Request) error
+}
+
 type transport struct {
 	gov            *Governor
 	next           http.RoundTripper
@@ -359,18 +378,34 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return t.attempt(req, req.Body)
 	}
 	for retry := 0; ; retry++ {
-		// A request already given up on reports its own cancellation, not a
-		// refusal for a hold it would never have waited out.
+		// unsent ends the request before this attempt is dispatched. Until
+		// the first dispatch the original body is still this transport's to
+		// close, as the RoundTripper contract requires; after it, the lower
+		// transport has taken it.
+		unsent := func(resp *http.Response, err error) (*http.Response, error) {
+			if retry == 0 && req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return resp, err
+		}
+		// A request already given up on reports its own cancellation, and
+		// one its budget can no longer pay for reports the budget stop,
+		// rather than waiting for or being refused on a hold.
 		if err := req.Context().Err(); err != nil {
-			return nil, err
+			return unsent(nil, err)
+		}
+		if a, ok := t.next.(Admitter); ok {
+			if err := a.Admit(req); err != nil {
+				return unsent(nil, err)
+			}
 		}
 		res, resp, err := t.awaitTurn(req, resource)
 		if resp != nil || err != nil {
-			return resp, err
+			return unsent(resp, err)
 		}
 		if err := req.Context().Err(); err != nil {
 			t.gov.release(res, refunded)
-			return nil, err
+			return unsent(nil, err)
 		}
 		body, err := attemptBody(req, retry)
 		if err != nil {
@@ -382,7 +417,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			t.gov.release(res, failed(err))
 			return nil, err
 		}
-		resource = t.gov.observe(res, resp.Header)
+		resource = t.gov.observe(res, resp)
 		if !rateLimited(resp) || retry >= MaxRetries || !replayable(req) {
 			return resp, nil
 		}
@@ -399,10 +434,10 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // maxWaitRounds bounds how many consecutive holds one request sits through
-// before it is sent despite a short hold. A hold can be renewed while a
-// request waits (other requests spend the fresh window first); after a few
-// rounds GitHub's own answer is better than waiting on. A hold longer than
-// MaxWait still refuses it.
+// before it is sent despite a speculative hold (waiting on in-flight
+// answers). A hold can be renewed while a request waits (other requests spend
+// the fresh window first); after a few rounds GitHub's own answer is better
+// than waiting on. A hold GitHub has confirmed still refuses it.
 const maxWaitRounds = MaxRetries + 1
 
 // awaitTurn blocks until req may be sent. It returns a refusal response when
@@ -502,13 +537,17 @@ func drain(resp *http.Response) {
 // X-RateLimit-Remaining (primary limit). A 403 without those signals is a
 // permission denial and is returned untouched.
 func rateLimited(resp *http.Response) bool {
-	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+	if !rateLimitStatus(resp.StatusCode) {
 		return false
 	}
 	if _, ok := retryAfter(resp.Header); ok {
 		return true
 	}
 	return resp.Header.Get("X-RateLimit-Remaining") == "0"
+}
+
+func rateLimitStatus(code int) bool {
+	return code == http.StatusForbidden || code == http.StatusTooManyRequests
 }
 
 // resourceFor guesses the rate-limit resource a request will be charged to, so
