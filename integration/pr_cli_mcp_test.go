@@ -238,6 +238,10 @@ func prIntegrationProvider(t *testing.T, mode string, w http.ResponseWriter, r *
 		return map[string]any{"number": n, "html_url": fmt.Sprintf("https://github.com/acme/api/pull/%d", n), "repository_url": "https://api.github.com/repos/acme/api", "title": "PR fixture", "state": "open", "draft": false, "user": map[string]any{"login": "octocat"}, "created_at": "2026-08-24T13:00:00Z", "updated_at": "2026-08-24T13:00:00Z", "assignees": []any{}, "requested_reviewers": []any{}, "requested_teams": []any{}, "labels": []any{}, "pull_request": map[string]any{}}
 	}
 	if path == "/orgs/acme/repos" {
+		// Only the inbox still enumerates; PR activity discovers org PRs by search.
+		if mode != "inbox" {
+			t.Errorf("PR activity enumerated organization repositories")
+		}
 		write([]any{map[string]any{"full_name": "acme/api", "private": true}})
 		return
 	}
