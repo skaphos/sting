@@ -198,6 +198,25 @@ func EnrichmentPartial(delivered, requested int) model.Disclosure {
 	}
 }
 
+// CommitDetailPartial reports that the request ceiling was reached before
+// every commit's requested per-commit detail (stats, files or diffs) was
+// fetched. complete is the length of the prefix, in result order, that is
+// guaranteed to carry all of it; commits after that prefix may carry complete,
+// partial or no detail. Commit results carry no per-commit enrichment marker,
+// so this is how a reader tells an unenriched commit from one that changed
+// nothing.
+func CommitDetailPartial(complete, total int) model.Disclosure {
+	return model.Disclosure{
+		Kind: model.DisclosureEnrichmentPartial,
+		Reason: fmt.Sprintf("Complete detail for the first %d of %d commits: the request ceiling was reached, "+
+			"so the requested detail is guaranteed only for the first %d commits in result order "+
+			"(diffs there are still subject to the patch size limit). Later commits may carry complete, "+
+			"partial or no detail; treat missing detail on them as unknown, not as an empty change.",
+			complete, total, complete),
+		NextAction: "Raise --max-requests, or lower --max-commits or narrow the window so detail fits the ceiling.",
+	}
+}
+
 // DormantReposSkipped reports that an org-scope commit scan left repositories
 // unscanned because their last push predates the window. It is a stated bound,
 // not a failure: a commit is normally pushed after it is made, so such a
