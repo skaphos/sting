@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/skaphos/sting/config"
 	"github.com/skaphos/sting/model"
@@ -123,6 +124,78 @@ func TestPRListingStopsPagingAtWindowStart(t *testing.T) {
 		if i > 0 && comparePR(got.PRs[i-1].PR, entry.PR) >= 0 {
 			t.Fatalf("result order not stable: %+v", got.PRs)
 		}
+	}
+}
+
+// A capped bounded listing keeps the most recently updated record even when
+// creation order disagrees, and the kept set does not depend on page size.
+func TestPRListingCapKeepsMostRecentlyUpdated(t *testing.T) {
+	for _, perPage := range []int{1, 2} {
+		f := newPRFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasSuffix(r.URL.Path, "/pulls") {
+				prJSON(t, w, []any{})
+				return
+			}
+			recent := prPayload(2) // created earlier, updated later
+			recent["created_at"] = "2026-08-19T00:00:00Z"
+			recent["updated_at"] = "2026-08-24T00:00:00Z"
+			older := prPayload(1) // created later, updated earlier
+			older["created_at"] = "2026-08-23T00:00:00Z"
+			older["updated_at"] = "2026-08-23T12:00:00Z"
+			items := []any{recent, older} // the provider's updated-desc order
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			if perPage == 1 {
+				items = items[max(page, 1)-1 : max(page, 1)]
+				if page < 2 {
+					w.Header().Set("Link", fmt.Sprintf("<http://%s/repos/acme/api/pulls?page=2>; rel=\"next\"", r.Host))
+				}
+			}
+			prJSON(t, w, items)
+		})
+		c, err := New("", f.server.URL+"/", perPage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := config.Default().ResolvePRs(config.PRRequest{Scope: "repos", Repos: []string{"acme/api"}, TimeBasis: "updated", MaxPRs: new(1)}, prClock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.CollectPRs(context.Background(), q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Count != 1 || got.PRs[0].PR.Number != 2 {
+			t.Fatalf("per_page=%d kept %+v, want only #2 (most recently updated)", perPage, got.PRs)
+		}
+		limited := false
+		for _, d := range got.Disclosures {
+			limited = limited || d.Kind == "result-limit"
+		}
+		if !got.Truncated || got.Coverage.DiscoveryComplete || !limited {
+			t.Fatalf("per_page=%d capped run not disclosed: truncated=%v coverage=%+v", perPage, got.Truncated, got.Coverage)
+		}
+	}
+}
+
+// Update-order ties fall back to creation time and then identity, and a record
+// without an update time sorts last, so the order is total and deterministic.
+func TestSortPRPageByUpdateIsTotal(t *testing.T) {
+	at := func(s string) *time.Time { v, _ := time.Parse(time.RFC3339, s); return &v }
+	page := []model.PullRequest{
+		{Repo: "acme/api", Number: 5},
+		{Repo: "acme/api", Number: 4, UpdatedAt: at("2026-08-20T00:00:00Z")},
+		{Repo: "acme/api", Number: 3, UpdatedAt: at("2026-08-24T00:00:00Z")},
+		{Repo: "acme/api", Number: 2, UpdatedAt: at("2026-08-24T00:00:00Z"), CreatedAt: at("2026-08-21T00:00:00Z")},
+		{Repo: "acme/api", Number: 1, UpdatedAt: at("2026-08-24T00:00:00Z"), CreatedAt: at("2026-08-21T00:00:00Z")},
+		{Repo: "acme/api", Number: 6},
+	}
+	sortPRPageByUpdate(page)
+	got := []int{}
+	for _, p := range page {
+		got = append(got, p.Number)
+	}
+	if fmt.Sprint(got) != "[1 2 3 4 5 6]" {
+		t.Fatalf("order = %v, want [1 2 3 4 5 6]", got)
 	}
 }
 
