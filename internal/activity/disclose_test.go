@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/skaphos/sting/internal/activity"
 	"github.com/skaphos/sting/model"
@@ -274,5 +275,21 @@ func TestAuthorFilterNotAppliedNamesTheAuthor(t *testing.T) {
 	t.Parallel()
 	if got := activity.AuthorFilterNotApplied("octocat"); !strings.Contains(got.Reason, "octocat") {
 		t.Errorf("reason does not name the author: %q", got.Reason)
+	}
+}
+
+func TestDormantReposSkipped(t *testing.T) {
+	cutoff := time.Date(2026, 5, 19, 0, 0, 0, 0, time.UTC)
+	d := activity.DormantReposSkipped(3, cutoff)
+	if d.Kind != model.DisclosureDormantReposSkipped {
+		t.Errorf("Kind = %q, want %q", d.Kind, model.DisclosureDormantReposSkipped)
+	}
+	for _, want := range []string{"3 repositories", "2026-05-19T00:00:00Z"} {
+		if !strings.Contains(d.Reason, want) {
+			t.Errorf("Reason = %q, want it to contain %q", d.Reason, want)
+		}
+	}
+	if d.NextAction == "" {
+		t.Error("NextAction is empty; a bound must name a next step")
 	}
 }
