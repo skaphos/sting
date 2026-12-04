@@ -4,8 +4,10 @@ package mcpserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,6 +71,148 @@ func TestGetCommitsDeadlineReturnsPartialWithDisclosure(t *testing.T) {
 	}
 	if text := firstText(res); !strings.Contains(text, "per-call deadline of 20ms") || !strings.Contains(text, "aaa111") {
 		t.Errorf("rendered text does not disclose the deadline alongside the evidence:\n%s", text)
+	}
+}
+
+// gitlabCommit is one GitLab commit-list entry for the stalled-provider tests.
+const gitlabCommit = `[{"id":"aaa111","message":"first","author_name":"Octo","author_email":"octo@example.com",
+	"authored_date":"2026-07-20T10:00:00Z","web_url":"https://gitlab.example.com/acme/fast/-/commit/aaa111"}]`
+
+// stalledGitLab serves acme/fast and never answers for anything else.
+func stalledGitLab(t *testing.T) *handler {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.EscapedPath(), "/projects/acme%2Ffast/") {
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(gitlabCommit))
+	}))
+	t.Cleanup(srv.Close)
+	cfg := config.Default()
+	cfg.GitLabBaseURL = srv.URL + "/api/v4/"
+	return &handler{cfg: cfg, deadline: 200 * time.Millisecond}
+}
+
+// TestGetCommitsGitLabDeadlineEndToEnd: net/http reports a stalled GitLab
+// request with the context's cause rather than context.DeadlineExceeded, and
+// that must still read as the server's soft deadline, with or without
+// commits gathered before it.
+func TestGetCommitsGitLabDeadlineEndToEnd(t *testing.T) {
+	for _, tc := range []struct {
+		repos []string
+		count int
+	}{
+		{[]string{"acme/fast", "acme/stalled"}, 1},
+		{[]string{"acme/stalled"}, 0},
+	} {
+		h := stalledGitLab(t)
+		res, out, err := h.getCommits(context.Background(), nil, GetCommitsInput{
+			Provider: "gitlab", Author: "octocat", Scope: "repos", Repos: tc.repos,
+			Since: "2026-07-18", Until: "2026-07-25",
+		})
+		if err != nil || res == nil || res.IsError {
+			t.Fatalf("repos=%v: deadline reported as failure: err=%v text=%s", tc.repos, err, firstText(res))
+		}
+		if out.Count != tc.count || !out.Truncated || !hasDisclosure(out.Disclosures, model.DisclosureDeadlineBounded) {
+			t.Fatalf("repos=%v: want %d commits, Truncated and the deadline disclosure: %+v", tc.repos, tc.count, out)
+		}
+	}
+}
+
+// TestGetRepoActivityDeadlineEndToEnd runs the real GitHub activity collector
+// against a provider that never answers.
+func TestGetRepoActivityDeadlineEndToEnd(t *testing.T) {
+	h := stalledPRProvider(t)
+	res, out, err := h.getRepoActivity(context.Background(), nil, GetRepoActivityInput{Repo: "acme/stalled"})
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("deadline reported as failure: err=%v text=%s", err, firstText(res))
+	}
+	if !hasDisclosure(out.Disclosures, model.DisclosureDeadlineBounded) || hasDisclosure(out.Disclosures, model.DisclosureCollectionFailed) {
+		t.Fatalf("want only the deadline disclosure: %+v", out.Disclosures)
+	}
+}
+
+// clientTimeout stands in for net/http's Client.Timeout error: it matches
+// context.DeadlineExceeded but is the provider's own per-request timeout.
+type clientTimeout struct{}
+
+func (clientTimeout) Error() string        { return "Client.Timeout exceeded while awaiting headers" }
+func (clientTimeout) Timeout() bool        { return true }
+func (clientTimeout) Is(target error) bool { return target == context.DeadlineExceeded }
+
+// TestDeadlineKeepsProviderTimeout: the providers' own HTTP timeout firing
+// before the server deadline is a provider failure even when collection only
+// returns after the deadline, so no handler may clear it as a deadline stop.
+func TestDeadlineKeepsProviderTimeout(t *testing.T) {
+	timeout := &url.Error{Op: "Get", URL: "https://api.example.com/x", Err: clientTimeout{}}
+	oldA, oldP, oldI := collectActivity, collectPRs, collectPRInbox
+	t.Cleanup(func() { collectActivity, collectPRs, collectPRInbox = oldA, oldP, oldI })
+	stubCommits(t, func(ctx context.Context) (model.Result, error) {
+		r, _ := partialCommits(ctx)
+		return r, fmt.Errorf("list commits acme/widgets: %w", timeout)
+	})
+	collectActivity = func(ctx context.Context, _ config.Config, _ model.ActivityQuery, _ ...commitclient.Option) (model.ActivityResult, error) {
+		<-ctx.Done()
+		return model.ActivityResult{SchemaVersion: model.ActivitySchemaVersion, Repo: "acme/widgets"}, timeout
+	}
+	collectPRs = func(ctx context.Context, _ config.Config, _ model.PRQuery, _ ...commitclient.Option) (model.PRResult, error) {
+		<-ctx.Done()
+		return model.PRResult{SchemaVersion: model.PRSchemaVersion, PRs: []model.PRActivityEntry{}}, timeout
+	}
+	collectPRInbox = func(ctx context.Context, _ config.Config, _ model.PRInboxQuery, _ ...commitclient.Option) (model.PRInboxResult, error) {
+		<-ctx.Done()
+		return model.PRInboxResult{SchemaVersion: model.PRInboxSchemaVersion, PRs: []model.PRInboxEntry{}}, timeout
+	}
+	h := &handler{cfg: config.Default(), deadline: 10 * time.Millisecond}
+	ctx := context.Background()
+
+	if res, _, err := h.getCommits(ctx, nil, GetCommitsInput{Author: "octocat"}); err != nil || !res.IsError {
+		t.Errorf("get_commits cleared a provider timeout: err=%v", err)
+	}
+	if res, _, err := h.getRepoActivity(ctx, nil, GetRepoActivityInput{Repo: "acme/widgets"}); err != nil || !res.IsError {
+		t.Errorf("get_repo_activity cleared a provider timeout: err=%v", err)
+	}
+	if res, _, err := h.getPRs(ctx, nil, GetPRsInput{Author: "octocat"}); err != nil || !res.IsError {
+		t.Errorf("get_prs cleared a provider timeout: err=%v", err)
+	}
+	if res, _, err := h.getPRInbox(ctx, nil, GetPRInboxInput{User: "octocat"}); err != nil || !res.IsError {
+		t.Errorf("get_pr_inbox cleared a provider timeout: err=%v", err)
+	}
+}
+
+func TestDeadlineHitAttribution(t *testing.T) {
+	de := &deadlineError{limit: time.Millisecond}
+	ctx, cancel := context.WithTimeoutCause(context.Background(), time.Millisecond, de)
+	defer cancel()
+	<-ctx.Done()
+	timeout := &url.Error{Op: "Get", URL: "x", Err: clientTimeout{}}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"bare sentinel (go-github)", fmt.Errorf("list: %w", context.DeadlineExceeded), true},
+		{"own cause (net/http)", &url.Error{Op: "Get", URL: "x", Err: de}, true},
+		{"joined sentinel", errors.Join(errors.New("other"), context.DeadlineExceeded), true},
+		{"provider client timeout", timeout, false},
+		{"joined provider timeout", errors.Join(errors.New("other"), timeout), false},
+		{"provider failure", errors.New("HTTP 500"), false},
+	} {
+		if got := deadlineHit(ctx, tc.err); got != tc.want {
+			t.Errorf("%s: deadlineHit = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if !errors.Is(de, context.DeadlineExceeded) {
+		t.Error("deadlineError must unwrap to context.DeadlineExceeded")
+	}
+	if got := deadlineCause(ctx, &url.Error{Op: "Get", URL: "x", Err: de}).Error(); strings.Count(got, "per-call deadline") != 1 {
+		t.Errorf("deadline named more than once: %q", got)
+	}
+	if deadlineHit(context.Background(), context.DeadlineExceeded) {
+		t.Error("deadline reported without the server deadline firing")
 	}
 }
 

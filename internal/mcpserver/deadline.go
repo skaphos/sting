@@ -15,14 +15,18 @@ import (
 )
 
 // deadlineError is the context cause set when the server's soft per-call
-// deadline expires. Providers only ever see context.DeadlineExceeded (that is
-// what ctx.Err() reports), so the handlers read the cause to tell the server's
-// own deadline apart from a client cancellation.
+// deadline expires. A provider can surface it two ways: go-github returns
+// ctx.Err(), the bare context.DeadlineExceeded, while net/http (and so the
+// GitLab client) returns context.Cause, this error. It unwraps to
+// context.DeadlineExceeded so every provider-side check treats both as the
+// same timeout.
 type deadlineError struct{ limit time.Duration }
 
 func (e *deadlineError) Error() string {
 	return fmt.Sprintf("server per-call deadline of %s reached", e.limit)
 }
+
+func (e *deadlineError) Unwrap() error { return context.DeadlineExceeded }
 
 // progressInterval is how often a call that supplied a progress token hears
 // from the server. A variable so tests do not wait for real intervals.
@@ -54,19 +58,50 @@ func (h *handler) begin(ctx context.Context, req *mcp.CallToolRequest) (context.
 }
 
 // deadlineHit reports whether err is the server's soft deadline ending ctx,
-// rather than a client cancellation or a provider failure. Both must hold: a
-// provider failure that the collector returns only after the deadline has also
-// fired is still that failure, and must not be cleared or relabelled.
+// rather than a client cancellation or a provider failure. The deadline must
+// have fired and err must carry it: either this call's own cause, or the bare
+// context.DeadlineExceeded sentinel that ctx.Err() returns. errors.Is is not
+// enough for the sentinel, because the providers' own per-request HTTP timeout
+// also matches it (through an Is method) and is a provider failure, even when
+// collection only returns after the deadline has also fired.
 func deadlineHit(ctx context.Context, err error) bool {
-	var de *deadlineError
-	return errors.Is(err, context.DeadlineExceeded) && errors.As(context.Cause(ctx), &de)
+	de, ok := context.Cause(ctx).(*deadlineError)
+	if !ok || err == nil {
+		return false
+	}
+	return errors.Is(err, de) || wraps(err, context.DeadlineExceeded)
+}
+
+// wraps reports whether target itself, by identity, is in err's chain. Unlike
+// errors.Is it ignores Is methods, so a look-alike timeout does not match.
+func wraps(err, target error) bool {
+	for err != nil {
+		if err == target {
+			return true
+		}
+		switch u := err.(type) {
+		case interface{ Unwrap() error }:
+			err = u.Unwrap()
+		case interface{ Unwrap() []error }:
+			for _, e := range u.Unwrap() {
+				if wraps(e, target) {
+					return true
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // deadlineCause wraps err for the paths that have no result to attach a
 // disclosure to, so the failure still names the deadline rather than reading
 // as a bare "context deadline exceeded".
 func deadlineCause(ctx context.Context, err error) error {
-	if !deadlineHit(ctx, err) {
+	if !deadlineHit(ctx, err) || errors.Is(err, context.Cause(ctx)) {
+		// Not the deadline, or (on the net/http path) it already names it.
 		return err
 	}
 	return fmt.Errorf("%w: %w", context.Cause(ctx), err)
