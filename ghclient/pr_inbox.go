@@ -88,6 +88,7 @@ func (c *Client) CollectPRInbox(ctx context.Context, q model.PRInboxQuery) (mode
 	if err != nil {
 		return model.PRInboxResult{}, err
 	}
+	s.inbox = true
 	result := model.PRInboxResult{SchemaVersion: model.PRInboxSchemaVersion, Workflow: "pr-inbox", Provider: model.ProviderGitHub, GeneratedAt: time.Now().UTC(), Query: q, PRs: []model.PRInboxEntry{}}
 	// Every inbox scope is discovered through relationship search; repos and
 	// org scopes only add repo:/org: qualifiers.
@@ -362,11 +363,15 @@ func (i *prInboxCollector) confirm(ctx context.Context) error {
 		}
 		// A record that omits state or draft does not contradict the search hit,
 		// which already established both; only an explicit mismatch does.
-		if p.State == nil {
+		// A field filled this way is no longer missing, so its marker goes too
+		// (missing_fields and the metadata-unavailable disclosure derive from it).
+		if p.State == nil && c.pr.State != nil {
 			p.State = c.pr.State
+			p.MissingFields = slices.DeleteFunc(p.MissingFields, func(f string) bool { return f == "state" })
 		}
-		if p.Draft == nil {
+		if p.Draft == nil && c.pr.Draft != nil {
 			p.Draft = c.pr.Draft
+			p.MissingFields = slices.DeleteFunc(p.MissingFields, func(f string) bool { return f == "draft" })
 		}
 		if p.State == nil || !i.selected(p) {
 			c.excluded = true

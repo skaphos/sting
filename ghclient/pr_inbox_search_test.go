@@ -488,6 +488,64 @@ func TestPRInboxWithdrawnReviewRequestIsDisclosed(t *testing.T) {
 	}
 }
 
+// TestPRInboxNextActionsFitSearchDiscovery checks that inbox recovery guidance
+// never points at repository listing or a target change as a way to verify,
+// since every inbox scope discovers through search.
+func TestPRInboxNextActionsFitSearchDiscovery(t *testing.T) {
+	f := newPRFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		items := []any{}
+		if inboxRole(r.URL.Query().Get("q")) == "author" {
+			items = append(items, inboxHit(1, "octocat"))
+		}
+		prJSON(t, w, map[string]any{"total_count": len(items), "incomplete_results": inboxRole(r.URL.Query().Get("q")) == "review", "items": items})
+	})
+	got := inboxCollect(t, f, config.PRInboxRequest{User: "octocat"})
+	seen := map[string]bool{}
+	for _, d := range got.Disclosures {
+		if d.Kind != "search-incomplete" && d.Kind != "reasons-incomplete" {
+			continue
+		}
+		seen[d.Kind] = true
+		if strings.Contains(d.NextAction, "listing") || strings.Contains(d.NextAction, "explicit repos") {
+			t.Fatalf("inbox guidance assumes listing or targets help: %+v", d)
+		}
+	}
+	if !seen["search-incomplete"] || !seen["reasons-incomplete"] {
+		t.Fatalf("fixture did not produce both gaps: %+v", got.Disclosures)
+	}
+	// PR activity keeps listing advice, but org scope now searches too.
+	for _, kind := range []string{"search-capped", "search-incomplete"} {
+		if next := prNextAction(kind); !strings.Contains(next, "repos scope") || strings.Contains(next, "org") {
+			t.Fatalf("activity %s guidance: %q", kind, next)
+		}
+	}
+}
+
+// TestPRInboxConfirmationFillsMissingFields reads a record that omits state and
+// draft; the search hit supplies both, so neither stays marked missing.
+func TestPRInboxConfirmationFillsMissingFields(t *testing.T) {
+	f := inboxFixture(t, map[string][]any{"review": {inboxHit(1, "other")}}, func(w http.ResponseWriter, n int) {
+		p := prPayload(n)
+		p["user"] = map[string]any{"login": "other"}
+		p["requested_reviewers"] = []any{map[string]any{"login": "octocat"}}
+		delete(p, "state")
+		delete(p, "draft")
+		prJSON(t, w, p)
+	})
+	got := inboxCollect(t, f, config.PRInboxRequest{User: "octocat"})
+	if got.Count != 1 || got.PRs[0].PR.State == nil || got.PRs[0].PR.Draft == nil {
+		t.Fatalf("fallback did not supply state and draft: %+v", got)
+	}
+	if slices.Contains(got.PRs[0].PR.MissingFields, "state") || slices.Contains(got.PRs[0].PR.MissingFields, "draft") {
+		t.Fatalf("filled fields still marked missing: %v", got.PRs[0].PR.MissingFields)
+	}
+	for _, d := range got.Disclosures {
+		if d.Kind == "metadata-unavailable" && (strings.Contains(d.Reason, "state") || strings.Contains(d.Reason, "draft")) {
+			t.Fatalf("filled field disclosed as unavailable: %+v", d)
+		}
+	}
+}
+
 // TestPRInboxConfirmationOmissionsAreNotContradictions covers a PR record that
 // omits state or requested_reviewers: neither is evidence against the search
 // hit, so the candidate survives without a provider-changed disclosure.
