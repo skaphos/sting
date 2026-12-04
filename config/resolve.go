@@ -32,7 +32,7 @@ type Request struct {
 	Provider string // github|gitlab; empty uses default
 	Author   string
 	Since    string // RFC3339 or YYYY-MM-DD; empty uses Window
-	Until    string // RFC3339 or YYYY-MM-DD; empty means now
+	Until    string // RFC3339 or YYYY-MM-DD (date covers the whole UTC day); empty means now
 	Window   string // look-back (e.g. "7d"); used only when Since is empty
 	Scope    string // search|repos|org; empty uses default
 	Repos    []string
