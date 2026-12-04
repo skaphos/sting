@@ -107,6 +107,9 @@ const (
 	// DisclosureEnrichmentPartial: the enrichment subset delivered was smaller
 	// than the one requested.
 	DisclosureEnrichmentPartial = "enrichment-partial"
+	// DisclosureDormantReposSkipped: an org-scope commit scan did not look
+	// inside repositories whose last push predates the window.
+	DisclosureDormantReposSkipped = "dormant-repos-skipped"
 )
 
 // ActivityQuery is the resolved, normalized repository-activity request. It is
