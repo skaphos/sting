@@ -15,7 +15,7 @@ import (
 // GetPRInboxInput cannot express activity filters; the SDK rejects unknown properties.
 type GetPRInboxInput struct {
 	Provider    string   `json:"provider,omitempty" jsonschema:"github only"`
-	Scope       string   `json:"scope,omitempty" jsonschema:"search (three paginated relationship searches plus every open PR page of each repo with a hit; with org or repos it is narrowed to them), repos (at least 1 request per repo), or org (at least 1 request per org repo)"`
+	Scope       string   `json:"scope,omitempty" jsonschema:"search, repos, or org: each runs the same three relationship searches, narrowed by repo: or org: qualifiers; unscoped search is public-only"`
 	Repos       []string `json:"repos,omitempty"`
 	Org         string   `json:"org,omitempty" jsonschema:"organization; with scope=search it narrows the search to that org, required for scope=org"`
 	User        string   `json:"user,omitempty" jsonschema:"login; omitted resolves sting's authenticated user"`

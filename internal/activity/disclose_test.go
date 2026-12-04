@@ -259,6 +259,13 @@ func TestCommitDetailPartialReportsTheNumbers(t *testing.T) {
 	if strings.Contains(got.Reason, "stats, files and diffs are complete") {
 		t.Errorf("reason claims every detail kind regardless of what was requested: %q", got.Reason)
 	}
+	// MCP get_commits emits this too, so the advice names the MCP parameters
+	// and not only the CLI flags.
+	for _, want := range []string{"max_requests", "max_commits"} {
+		if !strings.Contains(got.NextAction, want) {
+			t.Errorf("next action omits the MCP parameter %q: %q", want, got.NextAction)
+		}
+	}
 }
 
 func TestBudgetBoundedNextActionWorksForCLIAndMCPCallers(t *testing.T) {

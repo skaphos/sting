@@ -2,12 +2,49 @@
 package mcpserver
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/skaphos/sting/config"
 )
+
+// TestParameterGuidanceMatchesDiscovery pins the cost and advice the jsonschema
+// parameter descriptions give, so they cannot drift back to repository-listing
+// costs that inbox and org-scope PR discovery no longer pay.
+func TestParameterGuidanceMatchesDiscovery(t *testing.T) {
+	t.Parallel()
+	tag := func(v any, field string) string {
+		f, ok := reflect.TypeOf(v).FieldByName(field)
+		if !ok {
+			t.Fatalf("%T has no field %s", v, field)
+		}
+		return f.Tag.Get("jsonschema")
+	}
+	for _, c := range []struct {
+		name        string
+		got         string
+		want, stale []string
+	}{
+		{"get_pr_inbox scope", tag(GetPRInboxInput{}, "Scope"), []string{"same three relationship searches"}, []string{"open PR page", "per repo"}},
+		{"get_prs scope", tag(GetPRsInput{}, "Scope"), []string{"or org: paginated search", "lack refs", "time_basis any or closed"}, []string{"per org repo", "every PR found"}},
+		{"get_prs org", tag(GetPRsInput{}, "Org"), []string{"required for scope=org"}, []string{"preferred"}},
+		{"get_prs max_requests", tag(GetPRsInput{}, "MaxRequests"), []string{"narrow the window or targets"}, []string{"scope=search"}},
+		{"get_commits scope", tag(GetCommitsInput{}, "Scope"), []string{"on GitHub it skips repos", "GitLab scans every group project"}, nil},
+	} {
+		for _, w := range c.want {
+			if !strings.Contains(c.got, w) {
+				t.Errorf("%s omits %q: %q", c.name, w, c.got)
+			}
+		}
+		for _, s := range c.stale {
+			if strings.Contains(c.got, s) {
+				t.Errorf("%s still says %q: %q", c.name, s, c.got)
+			}
+		}
+	}
+}
 
 // TestReadOnlyTools pins the read-only tool set. sting is read-only by design,
 // so every tool it exposes must appear here; if a mutating tool is ever added,
@@ -55,13 +92,39 @@ func TestToolGuidanceSteersTowardCheapScopeAndExplainsBudget(t *testing.T) {
 			if !strings.Contains(d, "GitLab") || !strings.Contains(d, "PR-branch") {
 				t.Errorf("get_commits must limit search to GitHub default-branch work: %q", d)
 			}
+			// Dormant-repository skipping is GitHub-only; GitLab's group scan
+			// has no push-time pruning.
+			if !strings.Contains(d, "GitHub skips repos not pushed") || !strings.Contains(d, "GitLab scans every group project") {
+				t.Errorf("get_commits must scope dormant-repo skipping to GitHub: %q", d)
+			}
 		case "get_pr_inbox":
-			if !strings.Contains(d, "open PR pages") {
-				t.Errorf("get_pr_inbox must disclose per-repository verification cost: %q", d)
+			// The inbox discovers through relationship search in every scope and
+			// reads a PR record only to confirm an explicit user's review hit.
+			for _, want := range []string{"scope=search, repos and org all run the same three paginated relationship searches", "1,000", "No repository is listed", "1 PR read per review-request hit", "team-only"} {
+				if !strings.Contains(d, want) {
+					t.Errorf("get_pr_inbox must state the search-based cost (%q): %q", want, d)
+				}
+			}
+			for _, stale := range []string{"open PR pages", "at least 1 request per repo", "lists every org repo"} {
+				if strings.Contains(d, stale) {
+					t.Errorf("get_pr_inbox still describes repository listing (%q): %q", stale, d)
+				}
 			}
 		case "get_prs":
 			if !strings.Contains(d, "requires an author") {
 				t.Errorf("get_prs must state that search requires an author: %q", d)
+			}
+			// Org scope discovers through search, and history is read only when
+			// the record cannot decide the window.
+			for _, want := range []string{"scope=org both search", "time_basis any (default) or closed adds"} {
+				if !strings.Contains(d, want) {
+					t.Errorf("get_prs must state the search-based org cost (%q): %q", want, d)
+				}
+			}
+			for _, stale := range []string{"lists every org repo", "per PR found", "use search with an org"} {
+				if strings.Contains(d, stale) {
+					t.Errorf("get_prs still carries stale cost or scope-switch advice (%q): %q", stale, d)
+				}
 			}
 		}
 		if strings.Contains(d, "most complete") {
