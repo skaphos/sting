@@ -183,6 +183,7 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 		c.budget = apibudget.NewTransport(http.DefaultTransport, c.budgetCeiling)
 		httpClient.Transport = c.budget
 	}
+	httpClient.Transport = locationGuard{next: httpClient.Transport}
 
 	ghOpts := []github.ClientOptionsFunc{github.WithHTTPClient(httpClient)}
 	if token != "" {
@@ -204,6 +205,31 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	c.gh = gh
 	c.perPage = perPage
 	return c, nil
+}
+
+// locationGuard drops a redirect's Location header when it cannot be parsed.
+// net/http quotes an unparseable Location verbatim in its error, before
+// CheckRedirect can intervene, so a malformed Location carrying userinfo would
+// otherwise surface its password in sting's error. Without the header,
+// net/http returns the 3xx response as-is and go-github reports it as a
+// redirect with no location. A nil next means http.DefaultTransport.
+type locationGuard struct{ next http.RoundTripper }
+
+func (g locationGuard) RoundTrip(req *http.Request) (*http.Response, error) {
+	next := g.next
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	resp, err := next.RoundTrip(req)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	if loc := resp.Header.Get("Location"); loc != "" {
+		if _, perr := req.URL.Parse(loc); perr != nil {
+			resp.Header.Del("Location")
+		}
+	}
+	return resp, nil
 }
 
 // Cost reports what this client has consumed and the latest quota observation.

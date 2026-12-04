@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -120,17 +121,44 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	if err := baseurl.Check("redirect target", req.URL.String()); err != nil {
 		return fmt.Errorf("refusing redirect: %w", err)
 	}
+	// net/http also keeps the Authorization header on a redirect to another
+	// port of the same hostname or to a subdomain of it, so only same-host,
+	// same-port redirects (a path change, a trailing slash) are followed.
+	if len(via) > 0 && hostPort(req.URL) != hostPort(via[0].URL) {
+		return errors.New("refusing redirect to a different host or port")
+	}
 	return nil
+}
+
+// hostPort returns u's lowercased hostname and its port, defaulting the port
+// from the scheme so "https://h" and "https://h:443" compare equal.
+func hostPort(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(strings.ToLower(u.Hostname()), port)
 }
 
 // stripURLErrorUserinfo removes userinfo from the URL a *url.Error carries.
 // net/http masks only the password of a request URL, and when CheckRedirect
 // refuses a hop it reports the raw Location header instead, so a refused
 // redirect would otherwise echo whatever credentials the server put there.
+// When the Location header cannot be parsed at all, net/http quotes it in the
+// nested error text (not as a wrapped error), so that error is replaced with a
+// fixed message.
 func stripURLErrorUserinfo(err error) error {
 	var ue *url.Error
 	if !errors.As(err, &ue) {
 		return err
+	}
+	if ue.Err != nil && strings.HasPrefix(ue.Err.Error(), "failed to parse Location header") {
+		ue.Err = errors.New("failed to parse Location header of a redirect")
 	}
 	if u, perr := url.Parse(ue.URL); perr == nil {
 		u.User = nil
