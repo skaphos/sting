@@ -33,7 +33,10 @@ type prInboxCollector struct {
 	confirmed map[string]bool
 	// tried records candidates whose PR record was already requested, so a
 	// confirmation pass never pays twice for the same review hit.
-	tried      map[string]bool
+	tried map[string]bool
+	// settled records candidates whose PR record was read and applied. The
+	// record outranks any later search hit for the same PR.
+	settled    map[string]bool
 	exhaustive map[model.PRRelationship]bool
 }
 
@@ -50,7 +53,11 @@ func (c *Client) CollectPRInbox(ctx context.Context, q model.PRInboxQuery) (mode
 	// Every inbox scope is discovered through relationship search; repos and
 	// org scopes only add repo:/org: qualifiers.
 	s.selectionNotes(model.ScopeSearch, q.Repos, q.Org)
-	if q.User == "" {
+	if q.IdentitySource == "authenticated" {
+		// Always ask the credential: a User carried over from an earlier result
+		// may belong to another credential, while user-review-requested:@me
+		// always answers for this one.
+		q.User = ""
 		var user *github.User
 		err = s.do("identity", func() error { var e error; user, _, e = s.client.gh.Users.Get(ctx, ""); return e })
 		if err == nil {
@@ -69,7 +76,7 @@ func (c *Client) CollectPRInbox(ctx context.Context, q model.PRInboxQuery) (mode
 		}
 	}
 	result.Query = q
-	collector := &prInboxCollector{s: s, q: q, entries: map[string]model.PRInboxEntry{}, direct: q.IdentitySource == "authenticated", pending: map[string]bool{}, confirmed: map[string]bool{}, tried: map[string]bool{}, exhaustive: map[model.PRRelationship]bool{}}
+	collector := &prInboxCollector{s: s, q: q, entries: map[string]model.PRInboxEntry{}, direct: q.IdentitySource == "authenticated", pending: map[string]bool{}, confirmed: map[string]bool{}, tried: map[string]bool{}, settled: map[string]bool{}, exhaustive: map[model.PRRelationship]bool{}}
 	if err == nil {
 		err = collector.search(ctx)
 		if err == nil {
@@ -142,6 +149,9 @@ func (i *prInboxCollector) selected(p model.PullRequest) bool {
 // stop treating its stream as proof that the relationship is absent elsewhere.
 func (i *prInboxCollector) hit(p model.PullRequest, role model.PRRelationship) bool {
 	id := prIdentity(p)
+	if i.settled[id] {
+		return i.afterRecord(id, role)
+	}
 	if !i.selected(p) {
 		delete(i.entries, id)
 		delete(i.pending, id)
@@ -170,6 +180,22 @@ func (i *prInboxCollector) hit(p model.PullRequest, role model.PRRelationship) b
 	i.entries[id] = model.PRInboxEntry{PR: p, Reasons: reasons}
 	if pending && !i.tried[id] {
 		i.pending[id] = true
+	}
+	return true
+}
+
+// afterRecord applies a search hit that arrives after confirmation already read
+// the PR record. A PR the record excluded stays excluded, and the hit adds its
+// relationship only where the record omitted that field; the record's own
+// answer (including on review requests) is not overridden by older search data.
+func (i *prInboxCollector) afterRecord(id string, role model.PRRelationship) bool {
+	entry, ok := i.entries[id]
+	if !ok {
+		return true
+	}
+	if (role == model.PRAuthored && entry.PR.Author == "") || (role == model.PRAssigned && entry.PR.Assignees == nil) {
+		entry.Reasons = orderedReasons(entry.Reasons, []model.PRRelationship{role})
+		i.entries[id] = entry
 	}
 	return true
 }
@@ -242,6 +268,7 @@ func (i *prInboxCollector) confirm(ctx context.Context) error {
 			continue
 		}
 		delete(i.pending, id)
+		i.settled[id] = true
 		if i.s.publicOnly && raw.Base != nil && raw.Base.Repo != nil && raw.Base.Repo.GetPrivate() {
 			i.s.discoveryGap("provider-changed", "Repository is private during confirmation and is excluded by public-only selection.", p.Repo)
 			// The whole repository is excluded: drop its earlier hits too, and let

@@ -270,6 +270,84 @@ func TestPRInboxUnconfirmedReviewDoesNotFillCeiling(t *testing.T) {
 	})
 }
 
+// TestPRInboxRecordOutranksLaterSearchHits confirms review candidates early
+// (the ceiling is reached on the first review page), then serves stale search
+// hits on the next pages of the other streams. The PR records already read win:
+// a closed PR is not re-admitted and a rejected authorship is not restored.
+func TestPRInboxRecordOutranksLaterSearchHits(t *testing.T) {
+	var f *prFixture
+	f = newPRFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/repos/acme/api/pulls/") {
+			n, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/repos/acme/api/pulls/"))
+			p := prPayload(n)
+			p["user"] = map[string]any{"login": "other"}
+			switch n {
+			case 1:
+				p["requested_teams"] = []any{map[string]any{"slug": "reviewers"}}
+			case 3:
+				p["state"] = "closed"
+				p["requested_reviewers"] = []any{map[string]any{"login": "octocat"}}
+			default:
+				p["requested_reviewers"] = []any{map[string]any{"login": "octocat"}}
+			}
+			prJSON(t, w, p)
+			return
+		}
+		role, second := inboxRole(r.URL.Query().Get("q")), r.URL.Query().Get("page") == "2"
+		items := []any{}
+		switch {
+		case role == "review":
+			items = append(items, inboxHit(1, "other"), inboxHit(2, "other"), inboxHit(3, "other"))
+		case second && role == "author":
+			items = append(items, inboxHit(2, "octocat"))
+		case second && role == "assignee":
+			items = append(items, inboxHit(3, "other", "octocat"))
+		default:
+			next := *r.URL
+			query := next.Query()
+			query.Set("page", "2")
+			next.RawQuery = query.Encode()
+			w.Header().Set("Link", fmt.Sprintf("<%s%s>; rel=\"next\"", f.server.URL, next.RequestURI()))
+		}
+		prJSON(t, w, map[string]any{"total_count": len(items), "items": items})
+	})
+	two := 2
+	got := inboxCollect(t, f, config.PRInboxRequest{User: "octocat", MaxPRs: &two})
+	if got.Count != 1 || got.Cost.Consumed != 8 {
+		t.Fatalf("stale search hit outranked a PR record: %+v", got)
+	}
+	if e := got.PRs[0]; e.PR.Number != 2 || !slices.Equal(e.Reasons, []model.PRRelationship{model.PRReviewRequested}) || !e.ReasonsComplete {
+		t.Fatalf("rejected authorship restored: %+v", e)
+	}
+}
+
+// TestPRInboxAuthenticatedQueryReresolvesIdentity reuses an authenticated query
+// whose User came from another credential: the current identity must win.
+func TestPRInboxAuthenticatedQueryReresolvesIdentity(t *testing.T) {
+	f := inboxFixture(t, map[string][]any{"author": {inboxHit(1, "octocat")}}, nil)
+	c, err := New("", f.server.URL+"/", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := config.Default().ResolvePRInbox(config.PRInboxRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.User = "previous"
+	got, err := c.CollectPRInbox(t.Context(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Query.User != "octocat" || got.Cost.IdentityRequests != 1 || got.Count != 1 {
+		t.Fatalf("stale authenticated user reused: %+v", got)
+	}
+	for _, req := range f.requests {
+		if strings.Contains(req, "previous") {
+			t.Fatalf("searched for the previous credential's user: %s", req)
+		}
+	}
+}
+
 // TestPRInboxConfirmationOmissionsAreNotContradictions covers a PR record that
 // omits state or requested_reviewers: neither is evidence against the search
 // hit, so the candidate survives without a provider-changed disclosure.
