@@ -54,6 +54,26 @@ func TestPRValidation(t *testing.T) {
 	}
 }
 
+// An org or explicit repos bound an author-less search; an unbounded one is
+// still rejected, and bounding selectors keep their injection validation.
+func TestPRSearchAuthorOptionalWhenBounded(t *testing.T) {
+	for _, req := range []PRRequest{{Org: "acme"}, {Repos: []string{"acme/api"}}, {Scope: "org", Org: "acme"}} {
+		if _, err := Default().ResolvePRs(req, time.Now()); err != nil {
+			t.Errorf("rejected bounded %+v: %v", req, err)
+		}
+	}
+	for _, req := range []PRRequest{{}, {Scope: "search"}, {Org: "acme is:closed"}, {Org: "acme org:other"}, {Repos: []string{"acme/api is:closed"}}} {
+		if _, err := Default().ResolvePRs(req, time.Now()); err == nil {
+			t.Errorf("accepted %+v", req)
+		}
+	}
+	cfg := Default()
+	cfg.DefaultOrg = "acme"
+	if q, err := cfg.ResolvePRs(PRRequest{}, time.Now()); err != nil || q.Org != "acme" || q.Author != "" {
+		t.Errorf("default org did not bound search: %+v %v", q, err)
+	}
+}
+
 func TestPRTargetDefaultsAndOverrides(t *testing.T) {
 	cfg := Default()
 	cfg.DefaultRepos = []string{"Other/Repo"}
