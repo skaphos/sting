@@ -28,9 +28,12 @@ type prInboxCollector struct {
 	entries map[string]model.PRInboxEntry
 	// direct is true when the review stream matches direct user requests only.
 	// Otherwise review hits wait in pending until the PR record confirms them.
-	direct     bool
-	pending    map[string]bool
-	confirmed  map[string]bool
+	direct    bool
+	pending   map[string]bool
+	confirmed map[string]bool
+	// tried records candidates whose PR record was already requested, so a
+	// confirmation pass never pays twice for the same review hit.
+	tried      map[string]bool
 	exhaustive map[model.PRRelationship]bool
 }
 
@@ -66,7 +69,7 @@ func (c *Client) CollectPRInbox(ctx context.Context, q model.PRInboxQuery) (mode
 		}
 	}
 	result.Query = q
-	collector := &prInboxCollector{s: s, q: q, entries: map[string]model.PRInboxEntry{}, direct: q.IdentitySource == "authenticated", pending: map[string]bool{}, confirmed: map[string]bool{}, exhaustive: map[model.PRRelationship]bool{}}
+	collector := &prInboxCollector{s: s, q: q, entries: map[string]model.PRInboxEntry{}, direct: q.IdentitySource == "authenticated", pending: map[string]bool{}, confirmed: map[string]bool{}, tried: map[string]bool{}, exhaustive: map[model.PRRelationship]bool{}}
 	if err == nil {
 		err = collector.search(ctx)
 		if err == nil {
@@ -165,10 +168,39 @@ func (i *prInboxCollector) hit(p model.PullRequest, role model.PRRelationship) b
 		p = old.PR
 	}
 	i.entries[id] = model.PRInboxEntry{PR: p, Reasons: reasons}
-	if pending {
+	if pending && !i.tried[id] {
 		i.pending[id] = true
 	}
 	return true
+}
+
+// purgePrivate removes every collected entry from a repository that public-only
+// selection has since learned is private, not just the hit that revealed it.
+func (i *prInboxCollector) purgePrivate() {
+	if !i.s.publicOnly {
+		return
+	}
+	for id, entry := range i.entries {
+		if i.s.privateRepos[strings.ToLower(entry.PR.Repo)] {
+			delete(i.entries, id)
+			delete(i.pending, id)
+			delete(i.confirmed, id)
+		}
+	}
+}
+
+// makeRoom confirms pending review candidates once the PR ceiling is reached,
+// so an unconfirmed (possibly team-only) hit does not stop discovery by itself.
+func (i *prInboxCollector) makeRoom(ctx context.Context) error {
+	if !i.full() {
+		return nil
+	}
+	for id := range i.pending {
+		if !i.tried[id] {
+			return i.confirm(ctx)
+		}
+	}
+	return nil
 }
 func (i *prInboxCollector) changed(p model.PullRequest) {
 	i.s.gap("provider-changed", "The PR record contradicts search evidence; no transactional snapshot is claimed.", p.Repo, p.Number)
@@ -184,7 +216,12 @@ func (i *prInboxCollector) confirm(ctx context.Context) error {
 	}
 	slices.Sort(ids)
 	for _, id := range ids {
-		entry := i.entries[id]
+		entry, ok := i.entries[id]
+		if !ok || !i.pending[id] || i.tried[id] {
+			// Purged with a private repository, or already read once.
+			continue
+		}
+		i.tried[id] = true
 		owner, name, _ := splitRepo(entry.PR.Repo)
 		var raw *github.PullRequest
 		err := i.s.do("discovery", func() error {
@@ -207,7 +244,10 @@ func (i *prInboxCollector) confirm(ctx context.Context) error {
 		delete(i.pending, id)
 		if i.s.publicOnly && raw.Base != nil && raw.Base.Repo != nil && raw.Base.Repo.GetPrivate() {
 			i.s.discoveryGap("provider-changed", "Repository is private during confirmation and is excluded by public-only selection.", p.Repo)
-			delete(i.entries, id)
+			// The whole repository is excluded: drop its earlier hits too, and let
+			// later searches and confirmations skip it.
+			i.s.privateRepos[strings.ToLower(entry.PR.Repo)] = true
+			i.purgePrivate()
 			continue
 		}
 		// A record that omits state or draft does not contradict the search hit,
@@ -258,6 +298,7 @@ func (i *prInboxCollector) confirm(ctx context.Context) error {
 // finish settles completeness. An unconfirmed review candidate is kept with its
 // search reason rather than dropped, and disclosed as unconfirmed.
 func (i *prInboxCollector) finish() []model.PRInboxEntry {
+	i.purgePrivate()
 	out := []model.PRInboxEntry{}
 	for id, entry := range i.entries {
 		p := entry.PR
@@ -331,10 +372,31 @@ func (i *prInboxCollector) search(ctx context.Context) error {
 			}
 			st.page = next
 			st.done = next == 0
+			// The page may have revealed a private repository with earlier hits.
+			i.purgePrivate()
+			// A confirmation stop must not discard the rest of this page: its hits
+			// are still admitted (or disclosed at the ceiling) before returning.
+			var stop error
 			for _, p := range page {
-				if prTargetMatch(p.Repo, i.q.Repos, i.q.Org) && !i.hit(p, st.role) {
+				if !prTargetMatch(p.Repo, i.q.Repos, i.q.Org) {
+					continue
+				}
+				if _, exists := i.entries[prIdentity(p)]; !exists && stop == nil {
+					stop = i.makeRoom(ctx)
+					if i.s.publicOnly && i.s.privateRepos[strings.ToLower(p.Repo)] {
+						// Confirmation just excluded this hit's repository.
+						continue
+					}
+				}
+				if !i.hit(p, st.role) {
 					st.lossy = true
 				}
+			}
+			if stop == nil {
+				stop = i.makeRoom(ctx)
+			}
+			if stop != nil {
+				return stop
 			}
 			if i.full() {
 				if slices.ContainsFunc(streams, func(s prInboxStream) bool { return !s.done }) {

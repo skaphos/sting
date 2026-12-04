@@ -2,8 +2,10 @@
 package ghclient
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -177,6 +179,95 @@ func TestPRInboxResultLimit(t *testing.T) {
 	if got.Count != 1 || !got.Truncated || got.Coverage.DiscoveryComplete {
 		t.Fatalf("result limit: %+v", got)
 	}
+}
+
+// TestPRInboxPrivateRepositoryExcludesEarlierHits admits a public-only authored
+// hit, then learns its repository is private from a later read: the whole
+// repository is excluded, not just the hit that revealed it.
+func TestPRInboxPrivateRepositoryExcludesEarlierHits(t *testing.T) {
+	excluded := func(t *testing.T, got model.PRInboxResult) {
+		t.Helper()
+		if got.Count != 0 || !got.Truncated || got.Coverage.DiscoveryComplete {
+			t.Fatalf("hit from a private repository survived: %+v", got)
+		}
+		if !slices.ContainsFunc(got.Disclosures, func(d model.PRDisclosure) bool { return d.Kind == "provider-changed" && d.Repo == "acme/api" }) {
+			t.Fatalf("private exclusion not disclosed: %+v", got.Disclosures)
+		}
+	}
+	t.Run("confirmation", func(t *testing.T) {
+		f := inboxFixture(t, map[string][]any{"author": {inboxHit(1, "octocat")}, "review": {inboxHit(2, "other"), inboxHit(3, "other")}}, func(w http.ResponseWriter, n int) {
+			p := prPayload(n)
+			p["user"] = map[string]any{"login": "other"}
+			p["requested_reviewers"] = []any{map[string]any{"login": "octocat"}}
+			p["base"] = map[string]any{"ref": "main", "repo": map[string]any{"full_name": "acme/api", "private": true}}
+			prJSON(t, w, p)
+		})
+		got := inboxCollect(t, f, config.PRInboxRequest{User: "octocat"})
+		excluded(t, got)
+		// Three searches plus one read: the second review candidate shares the
+		// excluded repository and is not read.
+		if got.Cost.Consumed != 4 {
+			t.Fatalf("excluded repository still confirmed: %+v", got.Cost)
+		}
+	})
+	t.Run("search", func(t *testing.T) {
+		private := inboxHit(2, "other", "octocat")
+		private["repository"] = map[string]any{"full_name": "acme/api", "private": true}
+		f := inboxFixture(t, map[string][]any{"author": {inboxHit(1, "octocat")}, "assignee": {private}}, nil)
+		excluded(t, inboxCollect(t, f, config.PRInboxRequest{User: "octocat"}))
+	})
+}
+
+// TestPRInboxUnconfirmedReviewDoesNotFillCeiling fills max_prs=1 with a broad
+// review hit that turns out to be team-only. Confirmation must free the slot so
+// the direct request that follows, on the same page or the next, is collected.
+func TestPRInboxUnconfirmedReviewDoesNotFillCeiling(t *testing.T) {
+	read := func(w http.ResponseWriter, n int) {
+		p := prPayload(n)
+		p["user"] = map[string]any{"login": "other"}
+		if n == 1 {
+			p["requested_teams"] = []any{map[string]any{"slug": "reviewers"}}
+		} else {
+			p["requested_reviewers"] = []any{map[string]any{"login": "octocat"}}
+		}
+		prJSON(t, w, p)
+	}
+	one := 1
+	check := func(t *testing.T, got model.PRInboxResult, cost int) {
+		t.Helper()
+		if got.Count != 1 || got.PRs[0].PR.Number != 2 || !got.PRs[0].ReasonsComplete || got.Truncated || got.Cost.Consumed != cost {
+			t.Fatalf("team-only candidate displaced a direct request: %+v", got)
+		}
+	}
+	t.Run("same-page", func(t *testing.T) {
+		f := inboxFixture(t, map[string][]any{"review": {inboxHit(1, "other"), inboxHit(2, "other")}}, read)
+		check(t, inboxCollect(t, f, config.PRInboxRequest{User: "octocat", MaxPRs: &one}), 5)
+	})
+	t.Run("next-page", func(t *testing.T) {
+		var f *prFixture
+		f = newPRFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/repos/acme/api/pulls/") {
+				n, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/repos/acme/api/pulls/"))
+				read(w, n)
+				return
+			}
+			items := []any{}
+			if inboxRole(r.URL.Query().Get("q")) == "review" {
+				if r.URL.Query().Get("page") == "2" {
+					items = append(items, inboxHit(2, "other"))
+				} else {
+					next := *r.URL
+					query := next.Query()
+					query.Set("page", "2")
+					next.RawQuery = query.Encode()
+					w.Header().Set("Link", fmt.Sprintf("<%s%s>; rel=\"next\"", f.server.URL, next.RequestURI()))
+					items = append(items, inboxHit(1, "other"))
+				}
+			}
+			prJSON(t, w, map[string]any{"total_count": 2, "items": items})
+		})
+		check(t, inboxCollect(t, f, config.PRInboxRequest{User: "octocat", MaxPRs: &one}), 6)
+	})
 }
 
 // TestPRInboxConfirmationOmissionsAreNotContradictions covers a PR record that
