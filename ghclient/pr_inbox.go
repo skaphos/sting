@@ -31,23 +31,30 @@ type prInboxStream struct {
 //     user-review-requested:@me stream; payload author/assignees add to it).
 //   - broad: a broad review-requested: hit, which also matches team requests,
 //     so it is only a candidate until the PR record is read.
-//   - searchUnselected: a hit showed the PR closed or outside the draft filter.
+//   - searchUnselected: a hit showed the PR outside the open-PR selection:
+//     closed (including a closed hit whose merge status, and so exact state,
+//     search leaves unknown) or outside the draft filter.
 //
 // Facts from the PR record (read at most once, only for broad candidates):
 //   - excluded: the record shows the PR closed or outside the draft filter.
-//   - record: the record otherwise, with author, assignees and requested
-//     reviewers each either present (authoritative) or omitted (unknown).
+//   - record: the record otherwise, with author, assignees, requested reviewers
+//     and requested teams each either present (authoritative) or omitted.
 //   - a private base repository in a public-only inbox excludes the repository.
 //
 // Outcome, per PR:
 //   - Excluded entirely, final, and blocking all later evidence: a private
 //     repository (public-only), a record showing it unselected, or (with no
-//     record) a search hit showing it unselected.
+//     record) a search hit showing it unselected. When another search hit had
+//     shown the same PR selected, the conflict is disclosed as provider-changed.
 //   - Otherwise each relationship is decided separately. A field the record
 //     carries decides it, and contradicting search proof is disclosed as
 //     provider-changed. A field the record omits falls back to search proof.
 //     A broad review hit with no record, or whose record omits requested
 //     reviewers, is kept as an unconfirmed review request and disclosed.
+//   - A broad review hit is explained by the record when the user is a
+//     requested reviewer (direct) or teams are requested (team-only, not
+//     personal). A record carrying both fields with neither contradicts the
+//     hit and is disclosed as provider-changed; with teams omitted it is not.
 //   - A disproved relationship (say, a team-only review request) removes only
 //     that relationship: later author/assignee proof for a field the record
 //     omitted still admits the PR. No relationships left means not personal.
@@ -189,7 +196,7 @@ func (i *prInboxCollector) selected(p model.PullRequest) bool {
 // It reports the relationships, whether the review request is unconfirmed,
 // whether the PR is kept, and whether it is excluded entirely.
 func (i *prInboxCollector) outcome(c *inboxCandidate) (reasons []model.PRRelationship, pending, kept, excluded bool) {
-	if c.excluded || (i.s.publicOnly && i.s.privateRepos[strings.ToLower(c.pr.Repo)]) || (c.record == nil && c.searchUnselected) {
+	if c.excluded || i.private(c) || (c.record == nil && c.searchUnselected) {
 		return nil, false, false, true
 	}
 	r := c.record
@@ -221,6 +228,11 @@ func (i *prInboxCollector) outcome(c *inboxCandidate) (reasons []model.PRRelatio
 	return out, pending, len(out) > 0, false
 }
 
+// private reports whether public-only selection excludes the PR's repository.
+func (i *prInboxCollector) private(c *inboxCandidate) bool {
+	return i.s.publicOnly && i.s.privateRepos[strings.ToLower(c.pr.Repo)]
+}
+
 // contradicted reports whether the PR record disproves a relationship that
 // search proved; only fields the record carries can do so.
 func (i *prInboxCollector) contradicted(c *inboxCandidate) bool {
@@ -228,10 +240,16 @@ func (i *prInboxCollector) contradicted(c *inboxCandidate) bool {
 	if r == nil {
 		return false
 	}
+	user := func(v string) bool { return strings.EqualFold(v, i.q.User) }
 	if slices.Contains(c.search, model.PRAuthored) && r.Author != "" && !strings.EqualFold(r.Author, i.q.User) {
 		return true
 	}
-	return slices.Contains(c.search, model.PRAssigned) && r.Assignees != nil && !slices.ContainsFunc(r.Assignees, func(v string) bool { return strings.EqualFold(v, i.q.User) })
+	if slices.Contains(c.search, model.PRAssigned) && r.Assignees != nil && !slices.ContainsFunc(r.Assignees, user) {
+		return true
+	}
+	// A broad review hit is explained by a direct or a team request; a record
+	// that carries both fields and shows neither leaves it unexplained.
+	return c.broad && r.RequestedReviewers != nil && r.RequestedTeams != nil && len(r.RequestedTeams) == 0 && !slices.ContainsFunc(r.RequestedReviewers, user)
 }
 
 // hit records a search candidate's facts. The stream's qualifier proves its
@@ -246,7 +264,8 @@ func (i *prInboxCollector) hit(p model.PullRequest, role model.PRRelationship) b
 	if c == nil {
 		c = &inboxCandidate{pr: p}
 	}
-	if !i.selected(p) {
+	// A closed hit without merge data has no exact state, but it is not open.
+	if !i.selected(p) || (p.State == nil && i.s.closedIssues[id]) {
 		c.searchUnselected = true
 		i.cands[id] = c
 		return true
@@ -373,6 +392,10 @@ func (i *prInboxCollector) finish() []model.PRInboxEntry {
 		c := i.cands[id]
 		reasons, pending, kept, excluded := i.outcome(c)
 		if excluded {
+			if c.record == nil && !c.excluded && c.searchUnselected && (len(c.search) > 0 || c.broad) && !i.private(c) {
+				// Search showed the PR both selected and not: a provider change.
+				i.changed(c.pr)
+			}
 			continue
 		}
 		p := c.pr

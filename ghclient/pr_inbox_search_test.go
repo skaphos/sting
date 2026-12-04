@@ -452,6 +452,42 @@ func TestPRInboxOutcomeIsOrderIndependent(t *testing.T) {
 	}
 }
 
+// TestPRInboxClosedSearchHitExcludesPR shows the same PR open in one stream and
+// closed (without merge data, so its exact state is unknown) in another. With no
+// PR record read, the closed hit excludes it in either order, and the conflict
+// is disclosed.
+func TestPRInboxClosedSearchHitExcludesPR(t *testing.T) {
+	closed := inboxHit(1, "octocat", "octocat")
+	closed["state"] = "closed"
+	open := inboxHit(1, "octocat", "octocat")
+	for name, streams := range map[string]map[string][]any{
+		"open-first":   {"author": {open}, "assignee": {closed}},
+		"closed-first": {"author": {closed}, "assignee": {open}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := inboxCollect(t, inboxFixture(t, streams, nil), config.PRInboxRequest{User: "octocat"})
+			if got.Count != 0 || !got.Truncated || !slices.ContainsFunc(got.Disclosures, func(d model.PRDisclosure) bool { return d.Kind == "provider-changed" && d.Number == 1 }) {
+				t.Fatalf("closed search hit left the PR open: %+v", got)
+			}
+		})
+	}
+}
+
+// TestPRInboxWithdrawnReviewRequestIsDisclosed confirms a broad review hit whose
+// record requests neither the user nor any team: nothing explains the hit, so
+// the dropped candidate is disclosed rather than silently removed.
+func TestPRInboxWithdrawnReviewRequestIsDisclosed(t *testing.T) {
+	f := inboxFixture(t, map[string][]any{"review": {inboxHit(1, "other")}}, func(w http.ResponseWriter, n int) {
+		p := prPayload(n)
+		p["user"] = map[string]any{"login": "other"}
+		prJSON(t, w, p)
+	})
+	got := inboxCollect(t, f, config.PRInboxRequest{User: "octocat"})
+	if got.Count != 0 || !got.Truncated || !slices.ContainsFunc(got.Disclosures, func(d model.PRDisclosure) bool { return d.Kind == "provider-changed" && d.Number == 1 }) {
+		t.Fatalf("withdrawn review request dropped silently: %+v", got)
+	}
+}
+
 // TestPRInboxConfirmationOmissionsAreNotContradictions covers a PR record that
 // omits state or requested_reviewers: neither is evidence against the search
 // hit, so the candidate survives without a provider-changed disclosure.
