@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -95,12 +96,60 @@ func addAuthGitHubFlags(c *cobra.Command) {
 // --insecure-storage choice: when insecure is true it returns a file-only store
 // (NewInsecure) so the token is deterministically written to the plaintext
 // hosts.yml file instead of the system keyring; otherwise it returns the default
-// store (keyring preferred, automatic file fallback).
+// store (keyring).
 func credentialStoreForStorage(insecure bool) (credentials.Store, error) {
 	if insecure {
 		return credentials.NewInsecure()
 	}
 	return credentials.New()
+}
+
+// saveCredential stores cred for (provider, host), honoring --insecure-storage.
+// Without that flag the token goes to the system keyring or nowhere: plaintext
+// storage needs the user's explicit consent, so a keyring failure (no secret
+// service, locked keyring, timeout) is an error that tells the user how to opt
+// in. It returns whether the plaintext file was used.
+//
+//nolint:errcheck // fmt.Fprint* calls are for human CLI output; stderr write failures are not actionable here.
+func saveCredential(cmd *cobra.Command, provider credentials.Provider, host string, cred credentials.Token, insecure bool) (bool, error) {
+	store, err := credentialStoreForStorage(insecure)
+	if err != nil {
+		return false, fmt.Errorf("initialize credential store: %w", err)
+	}
+
+	usedInsecure, err := store.Save(cmd.Context(), provider, host, cred, !insecure)
+	switch {
+	case err == nil:
+		return usedInsecure, nil
+	case errors.Is(err, credentials.ErrKeyringWriteIndeterminate):
+		// A timed-out keyring write cannot be cancelled and may still land,
+		// replacing the token sting uses for this host while hosts.yml keeps
+		// naming the previous login. Do not claim nothing was saved.
+		//lint:ignore ST1005 user-facing CLI error with proper punctuation and newlines
+		//nolint:staticcheck // ST1005
+		return false, fmt.Errorf(`the system keyring did not respond in time (%v).
+The token may still be written to the keyring after this command exits, and
+would then replace the credential sting currently uses for %s while
+"sting auth status" still names the previous account.
+
+Once the keyring responds, run "sting auth logout %s --hostname %s" and log in
+again. To store the token unencrypted instead, re-run with --insecure-storage.`, err, host, provider, host)
+	case errors.Is(err, credentials.ErrSecureStorageUnavailable):
+		//lint:ignore ST1005 user-facing CLI error with proper punctuation and newlines
+		//nolint:staticcheck // ST1005
+		return false, fmt.Errorf(`the token was not saved: the system keyring is unavailable (%v).
+
+sting does not store tokens in plaintext without your consent. If you accept
+storing the token unencrypted in sting's hosts.yml, re-run this command with
+--insecure-storage.`, err)
+	case errors.Is(err, credentials.ErrStaleCredential):
+		// The new credential is saved and is the one sting will use; only an
+		// older secret could not be removed. Say so instead of failing the login.
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %v\n  The new credential is saved and in use; the old one is no longer used but remains in the system keyring. Remove it with your keyring tool if you no longer want it stored.\n", err)
+		return usedInsecure, nil
+	default:
+		return false, fmt.Errorf("failed to save credential: %w", err)
+	}
 }
 
 //nolint:errcheck // fmt.Fprint* calls are for human CLI output; stdout write failures are not actionable here.
@@ -235,21 +284,16 @@ See the documentation for the exact settings (enable Device Flow, callback http:
 	}
 
 	// Save the credential. --insecure-storage forces file storage; otherwise the
-	// keyring is preferred with automatic fallback to the file (secureOnly=false).
-	credStore, err := credentialStoreForStorage(authGitHubInsecure)
-	if err != nil {
-		return fmt.Errorf("initialize credential store: %w", err)
-	}
-
+	// keyring is required (no silent plaintext fallback).
 	cred := credentials.Token{
 		Type:        credentials.TokenTypeOAuth,
 		AccessToken: token.Token,
 		Username:    username,
 	}
 
-	usedInsecure, err := credStore.Save(cmd.Context(), credentials.ProviderGitHub, hostname, cred, false)
+	usedInsecure, err := saveCredential(cmd, credentials.ProviderGitHub, hostname, cred, authGitHubInsecure)
 	if err != nil {
-		return fmt.Errorf("failed to save credential: %w", err)
+		return err
 	}
 
 	fmt.Fprintln(cmd.OutOrStdout())

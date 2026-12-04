@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skaphos/sting/internal/ghrate"
 	"github.com/skaphos/sting/model"
 )
 
@@ -497,7 +498,7 @@ func TestCollectActivityRateLimitIsBounded(t *testing.T) {
 			}
 			w.Header().Set("X-RateLimit-Limit", "5000")
 			w.Header().Set("X-RateLimit-Remaining", "0")
-			w.Header().Set("X-RateLimit-Reset", "1784000000")
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprint(time.Now().Add(time.Hour).Unix()))
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
 		default:
@@ -507,7 +508,7 @@ func TestCollectActivityRateLimitIsBounded(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	c, err := New("test-token", ts.URL+"/", 100, WithRequestBudget(0))
+	c, err := New("test-token", ts.URL+"/", 100, WithRequestBudget(0), withRateRegistry(ghrate.NewRegistry(nil)))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -525,7 +526,7 @@ func TestCollectActivityRateLimitIsBounded(t *testing.T) {
 }
 
 func TestCollectActivityInvalidRepo(t *testing.T) {
-	c := newTestClient(t, "http://example.invalid", 100)
+	c := newTestClient(t, "https://example.invalid", 100)
 	q := activityQuery("not-a-repo")
 	if _, err := c.CollectActivity(context.Background(), q); err == nil {
 		t.Fatal("expected an error for a malformed repo")

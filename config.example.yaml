@@ -2,8 +2,8 @@
 #   $XDG_CONFIG_HOME/sting/config.yaml
 #   ~/.config/sting/config.yaml
 #   ~/.sting/config.yaml
-#   ./config.yaml
-# or point at any file with `sting --config path.yaml`.
+# or point at any file with `sting --config path.yaml`. The current directory
+# is never searched.
 #
 # Every key can also be set via environment as STING_<KEY> (e.g. STING_TOKEN),
 # and the config-bearing keys via flags. Precedence: defaults < file < env < flag.
@@ -18,14 +18,16 @@ provider: github               # github | gitlab
 # Metadata, Contents, and Pull requests permissions.
 token: ""
 
-# GitHub Enterprise API root; empty means public github.com.
+# GitHub Enterprise API root; empty means public github.com. Must be https
+# (http is accepted only for loopback hosts).
 base_url: ""
 
 # Dedicated GitLab PAT for sting. Kept separate from GitHub credentials and
 # ambient GitLab environment variables. Empty means unauthenticated public data.
 gitlab_token: ""
 
-# GitLab API v4 root; empty means GitLab.com.
+# GitLab API v4 root; empty means GitLab.com. Must be https (http is
+# accepted only for loopback hosts).
 gitlab_base_url: ""
 
 # Defaults applied when a query omits the corresponding flag/argument.

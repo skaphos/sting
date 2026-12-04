@@ -130,6 +130,25 @@ sting auth login github
 sting auth login gitlab
 ```
 
+### Where the token is stored
+
+`sting auth` saves the token in the system keyring (macOS Keychain, Windows
+Credential Manager, or the Secret Service on Linux). If the keyring is not
+available, for example on WSL, a headless server, or in a container, the login
+fails and the token is not saved. sting never writes a token in plaintext unless
+you ask it to: re-run the command with `--insecure-storage` to store the token
+unencrypted in `hosts.yml` in sting's config directory (`~/.config/sting/` by
+default), a file readable only by your user.
+
+If the keyring does not respond in time, the login also fails, but the keyring
+may still store the token afterwards. Once the keyring responds, run
+`sting auth logout` for that provider and host and log in again.
+
+```sh
+sting auth github --insecure-storage
+printf '%s\n' "$GITLAB_PAT" | sting auth gitlab --with-token --insecure-storage
+```
+
 > **GitHub token permissions.** sting only reads data, but the GitHub OAuth login
 > requests the classic `repo` scope, which is the narrowest classic scope that
 > reaches private repositories and which also grants **write** access that sting
@@ -174,8 +193,10 @@ For each provider and host, sting picks the most explicit credential available
 1. **Dedicated PAT**: `--token` / `STING_TOKEN` / config `token` (GitLab:
    `--gitlab-token` / `STING_GITLAB_TOKEN` / `gitlab_token`). An empty value
    counts as unset.
-2. **Stored credential** for that host, saved by `sting auth`: system keyring
-   first, then sting's own `hosts.yml`.
+2. **Stored credential** for that host, saved by `sting auth`. Each host has
+   one stored credential: the one from the most recent `sting auth` login,
+   whether it went to the system keyring or to `hosts.yml`, and whether it is an
+   OAuth token or a `--with-token` PAT. A new login replaces the previous one.
 3. **Anonymous**: public data only. Private repositories are silently absent.
 
 sting never reads `GITHUB_TOKEN`, `GITLAB_TOKEN`, or the `gh`/`glab` stored
@@ -364,7 +385,15 @@ scan.
 Every query is also bounded by a request ceiling (`max_requests`, default 500).
 Reaching it returns the evidence gathered so far rather than aborting, so a
 bounded run still exits `0`. JSON and Markdown report the consumed request cost
-and a `budget-bounded` disclosure with the reason and next safe action. If a
+and a `budget-bounded` disclosure with the reason and next safe action. On
+GitHub, when per-commit detail (`--stats`, `--files`, `--diffs`) is requested
+and the ceiling is reached before every commit's detail is fetched, detail is
+fetched in result order and an `enrichment-partial` disclosure states how many
+leading commits are guaranteed complete ("complete detail for the first k of n
+commits"); later commits may carry complete, partial or no detail. Markdown
+then lists commits in that result order, each labelled with its repository,
+instead of grouping them by repository. GitLab
+reports only the `budget-bounded` disclosure in that case. If a
 provider fails after gathering has begun, sting emits the partial evidence and
 still reports the provider error; it does not replace gathered commits with an
 empty result.
@@ -641,9 +670,14 @@ Use `--no-draft` to exclude drafts. The MCP equivalent is `get_pr_inbox`.
 
 All three reasons are combined and labeled on one entry per PR. Team-only requests,
 fulfilled/removed requests without another current relationship, and completed PRs do
-not qualify. Search verifies relationships through repository PR pages, which share the
-request budget. Provider changes and interrupted verification are disclosed; an incomplete
-report may not contain every match. Neither workflow assigns, reviews, closes, or merges PRs.
+not qualify. Every scope runs three relationship searches (`author:`, `assignee:`, and a
+review-request search), narrowed with `repo:` or `org:` qualifiers; the search that matched
+a PR is the evidence for that reason, so no repository is enumerated. With the credential's
+own identity the review search matches direct requests only (`user-review-requested:@me`);
+with `--user`, each review-request hit is confirmed as direct with one PR read, which shares
+the request budget. A budget stop keeps unconfirmed hits and discloses them. Search index
+lag, provider changes, and unconfirmed reasons are disclosed; an incomplete report may not
+contain every match. Neither workflow assigns, reviews, closes, or merges PRs.
 
 For example, `sting prs --scope org --org acme --time-basis closed --window 2w -o json`
 asks what closed during the window; `sting inbox --scope repos --repos acme/api -o json`
@@ -659,8 +693,16 @@ Malformed configuration or invalid shared settings still prevent MCP startup.
 
 Resolved in increasing precedence: built-in defaults → config file → environment
 (`STING_*`) → flags. The config file is discovered as `config.yaml` under
-`$XDG_CONFIG_HOME/sting`, `~/.config/sting`, `~/.sting`, or the current
-directory, or pointed at explicitly with `--config path.yaml`.
+`$XDG_CONFIG_HOME/sting`, `~/.config/sting`, or `~/.sting`, or pointed at
+explicitly with `--config path.yaml`. The current directory is never searched:
+`sting mcp` runs with a project checkout as its working directory, and a
+`config.yaml` committed to that project must not be able to redirect sting's
+token. A config file that exists but cannot be read or parsed is a hard error
+for the query, activity and PR workflows and stops `sting mcp` from starting.
+`sting auth` and `sting init` still run without it.
+
+`base_url` and `gitlab_base_url` must use `https`; plain `http` is accepted
+only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`), for local testing.
 
 | key                | env                     | flag                 | default    | meaning                                  |
 |--------------------|-------------------------|----------------------|------------|------------------------------------------|

@@ -21,3 +21,11 @@ func WithFilePath(dir string) Store {
 func WithKeyringForTest(backend KeyringBackend, configDir string) Store {
 	return newStore(configDir, backend)
 }
+
+// WithFileOnlyKeyringForTest mirrors NewInsecure with an injected backend: Save
+// always writes the plaintext file and uses the backend only for cleanup.
+func WithFileOnlyKeyringForTest(backend KeyringBackend, configDir string) Store {
+	s := newStore(configDir, backend)
+	s.fileOnly = true
+	return s
+}

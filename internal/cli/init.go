@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/skaphos/sting/internal/credentials"
@@ -144,6 +145,14 @@ func prompt(out io.Writer, in *bufio.Reader) string {
 	return strings.ToLower(strings.TrimSpace(text))
 }
 
+// wizardAuthGitHub and wizardAuthGitLab run the auth commands from the init
+// wizards; they are variables so tests can simulate a failed login without a
+// device flow.
+var (
+	wizardAuthGitHub = runAuthGitHub
+	wizardAuthGitLab = runAuthGitLab
+)
+
 func runGitHubAuthWizard(cmd *cobra.Command, out io.Writer, in *bufio.Reader) error {
 	fmt.Fprintln(out, "\nLaunching GitHub authentication (device flow)...")
 	fmt.Fprintln(out, "This is the same as running: sting auth github")
@@ -155,12 +164,13 @@ func runGitHubAuthWizard(cmd *cobra.Command, out io.Writer, in *bufio.Reader) er
 	authGitHubClientID = ""
 	authGitHubClientSecret = ""
 
-	if err := runAuthGitHub(cmd, nil); err != nil {
+	if err := wizardAuthGitHub(cmd, nil); err != nil {
 		fmt.Fprintln(out, "\nGitHub authentication was not completed.")
 		fmt.Fprintln(out, "You can try again later with: sting auth github")
 		ensureDefaultProvider("github")
-		printFinalSummary(out)
-		return nil // graceful - don't fail the whole init
+		// Return the error rather than printing "All set!": it carries the
+		// reason (e.g. an unavailable keyring and the --insecure-storage hint).
+		return fmt.Errorf("GitHub authentication was not completed: %w", err)
 	}
 
 	// Re-check and give strong success message
@@ -194,12 +204,11 @@ func runGitLabAuthWizard(cmd *cobra.Command, out io.Writer, in *bufio.Reader) er
 	authGitLabWeb = false
 	authGitLabInsecure = false
 
-	if err := runAuthGitLab(cmd, nil); err != nil {
+	if err := wizardAuthGitLab(cmd, nil); err != nil {
 		fmt.Fprintln(out, "\nGitLab authentication was not completed.")
 		fmt.Fprintln(out, "You can try again later with: sting auth gitlab")
 		ensureDefaultProvider("gitlab")
-		printFinalSummary(out)
-		return nil
+		return fmt.Errorf("GitLab authentication was not completed: %w", err)
 	}
 
 	// Re-check
@@ -269,10 +278,13 @@ func selectedConfigPath() string {
 	if configFile != "" {
 		return configFile
 	}
-	if path := v.ConfigFileUsed(); path != "" {
+	dirs := configSearchDirs()
+	// Only rewrite a discovered file when it lives in one of the standard user
+	// config locations; never a config.yaml that merely sits in the working
+	// directory or anywhere else sting did not choose.
+	if path := v.ConfigFileUsed(); path != "" && slices.Contains(dirs, filepath.Dir(path)) {
 		return path
 	}
-	dirs := configSearchDirs()
 	if len(dirs) == 0 {
 		return ""
 	}

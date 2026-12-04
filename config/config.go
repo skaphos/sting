@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/skaphos/sting/internal/baseurl"
 	"github.com/skaphos/sting/model"
 )
 
@@ -181,6 +182,12 @@ func (cfg Config) Validate() error {
 	}
 	if cfg.MaxRequests < 0 {
 		return fmt.Errorf("max_requests must be >= 0, got %d", cfg.MaxRequests)
+	}
+	if err := baseurl.Check("base_url", cfg.BaseURL); err != nil {
+		return err
+	}
+	if err := baseurl.Check("gitlab_base_url", cfg.GitLabBaseURL); err != nil {
+		return err
 	}
 	if cfg.DefaultWindow != "" {
 		if _, err := ParseWindow(cfg.DefaultWindow); err != nil {

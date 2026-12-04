@@ -45,7 +45,7 @@ func ExampleClient_CollectPRInbox() {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `[]`)
+		fmt.Fprint(w, `{"total_count":0,"items":[]}`)
 	}))
 	defer server.Close()
 	cfg := config.Default()

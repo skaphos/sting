@@ -48,6 +48,10 @@ func TestPRMCPConcurrentCalls(t *testing.T) {
 			t.Error("mutation")
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/search/issues") {
+			_, _ = w.Write([]byte(`{"total_count":0,"items":[]}`))
+			return
+		}
 		_, _ = w.Write([]byte(`[]`))
 	}))
 	defer server.Close()

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/skaphos/sting/config"
+	"github.com/skaphos/sting/internal/ghrate"
 )
 
 func TestPROrgGlobalFailureStops(t *testing.T) {
@@ -17,12 +18,12 @@ func TestPROrgGlobalFailureStops(t *testing.T) {
 					t.Errorf("org activity left the search stream: %s", r.URL.Path)
 				}
 				if status == 403 {
-					w.Header().Set("Retry-After", "10")
+					w.Header().Set("Retry-After", "3600")
 				}
 				w.WriteHeader(status)
 				prJSON(t, w, map[string]any{"message": "fixture failure"})
 			})
-			c, e := New("", f.server.URL+"/", 100)
+			c, e := New("", f.server.URL+"/", 100, withRateRegistry(ghrate.NewRegistry(nil)))
 			if e != nil {
 				t.Fatal(e)
 			}

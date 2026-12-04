@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/go-github/v93/github"
+	"github.com/skaphos/sting/internal/ghrate"
 	"github.com/skaphos/sting/model"
 )
 
@@ -119,7 +120,7 @@ func TestCollectScopeOrgRateLimit403Aborts(t *testing.T) {
 		case strings.Contains(r.URL.Path, "/orgs/skaphos/repos"):
 			_, _ = w.Write([]byte(twoRepos))
 		case strings.Contains(r.URL.Path, "/repos/skaphos/limited/commits"):
-			w.Header().Set("Retry-After", "60")
+			w.Header().Set("Retry-After", "3600")
 			http.Error(w, `{"message":"You have exceeded a secondary rate limit"}`, http.StatusForbidden)
 		default:
 			t.Errorf("unexpected path %q (scan should abort before reaching it)", r.URL.Path)
@@ -128,7 +129,7 @@ func TestCollectScopeOrgRateLimit403Aborts(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	c, err := New("", srv.URL+"/", 50)
+	c, err := New("", srv.URL+"/", 50, withRateRegistry(ghrate.NewRegistry(nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
