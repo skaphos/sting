@@ -482,6 +482,11 @@ func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []
 		skipped []model.SkippedRepo
 		dormant int
 	)
+	// A push during the scan moves that repository to the front of the
+	// pushed-desc order, shifting every other repository down one place, so the
+	// last repository of one page can reappear as the first of the next. Each
+	// repository is handled once so its commits are not counted twice.
+	seen := map[string]bool{}
 	cutoff := q.Since.Add(-pushedSkewMargin)
 	for page := 1; ; page++ {
 		if page > maxPages {
@@ -494,9 +499,10 @@ func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []
 		for _, r := range repos {
 			full := r.GetFullName()
 			owner, repo, ok := splitRepo(full)
-			if !ok {
+			if !ok || seen[full] {
 				continue
 			}
+			seen[full] = true
 			if pushed := r.GetPushedAt(); !q.IncludePullRequests && !pushed.IsZero() && pushed.Before(cutoff) {
 				dormant++
 				continue

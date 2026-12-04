@@ -864,3 +864,48 @@ func TestCollectScopeOrgScansDormantReposWhenIncludingPRs(t *testing.T) {
 		t.Errorf("PR branches scanned in = %v, want [sting dormant]", pulls)
 	}
 }
+
+// TestCollectScopeOrgScansRepeatedRepoOnce verifies that a repository listed on
+// two pages is scanned once. With most-recently-pushed ordering, a push during
+// the scan shifts every repository down one place, so the last entry of one
+// page reappears as the first of the next; scanning it again would count its
+// commits twice.
+func TestCollectScopeOrgScansRepeatedRepoOnce(t *testing.T) {
+	const page = `[{"full_name":"skaphos/sting","pushed_at":"2026-05-21T12:00:00Z"}]`
+	scans := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/orgs/skaphos/repos"):
+			if r.URL.Query().Get("page") != "2" {
+				w.Header().Set("Link", `<https://api.github.test/orgs/skaphos/repos?page=2>; rel="next"`)
+			}
+			_, _ = w.Write([]byte(page))
+		case strings.Contains(r.URL.Path, "/repos/skaphos/sting/commits"):
+			scans++
+			_, _ = w.Write([]byte(repoCommitsBody))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL, 50)
+	res, err := c.Collect(context.Background(), model.Query{
+		Author: "octocat",
+		Scope:  model.ScopeOrg,
+		Org:    "skaphos",
+		Since:  time.Date(2026, 5, 20, 0, 0, 0, 0, time.UTC),
+		Until:  time.Date(2026, 5, 22, 0, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if scans != 1 {
+		t.Errorf("repository scanned %d times, want 1", scans)
+	}
+	if res.Count != 1 {
+		t.Errorf("Count = %d, want 1 (the repeated repository's commit counted once)", res.Count)
+	}
+}
