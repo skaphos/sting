@@ -737,19 +737,25 @@ func TestNewPerPageClamping(t *testing.T) {
 
 // TestCollectScopeOrgStopsAtReposPushedBeforeWindow verifies that an org scan
 // asks for repositories most-recently-pushed first and stops at the first one
+// asks for repositories most-recently-pushed first and does not scan the ones
 // last pushed before the window opened, instead of spending a request on every
 // dormant repository in the org. A repository without a push timestamp is still
-// scanned, and the page after the stale repository is never fetched. A
-// repository pushed shortly before the window opened is also still scanned,
-// because a commit from a skewed clock can be dated inside the window even
-// though its push was not.
-func TestCollectScopeOrgStopsAtReposPushedBeforeWindow(t *testing.T) {
+// scanned wherever it appears, including after a stale repository and on a
+// later page. A repository pushed shortly before the window opened is also
+// still scanned, because a commit from a skewed clock can be dated inside the
+// window even though its push was not. The repositories left unscanned are
+// disclosed.
+func TestCollectScopeOrgSkipsReposPushedBeforeWindow(t *testing.T) {
 	const repos = `[
 		{"full_name":"skaphos/sting","pushed_at":"2026-05-21T12:00:00Z"},
 		{"full_name":"skaphos/unknown"},
 		{"full_name":"skaphos/skewed","pushed_at":"2026-05-19T23:59:00Z"},
 		{"full_name":"skaphos/dormant","pushed_at":"2026-05-18T23:59:00Z"},
 		{"full_name":"skaphos/older","pushed_at":"2023-01-01T00:00:00Z"}
+	]`
+	const page2 = `[
+		{"full_name":"skaphos/oldest","pushed_at":"2022-01-01T00:00:00Z"},
+		{"full_name":"skaphos/late-unknown"}
 	]`
 	var scanned []string
 	mux := http.NewServeMux()
@@ -763,10 +769,14 @@ func TestCollectScopeOrgStopsAtReposPushedBeforeWindow(t *testing.T) {
 				t.Errorf("direction = %q, want desc", got)
 			}
 			if r.URL.Query().Get("page") == "2" {
-				t.Errorf("org repo pagination should stop at the first repo pushed before the window")
+				_, _ = w.Write([]byte(page2))
+				return
 			}
 			w.Header().Set("Link", `<https://api.github.test/orgs/skaphos/repos?page=2>; rel="next"`)
 			_, _ = w.Write([]byte(repos))
+		case strings.Contains(r.URL.Path, "/repos/skaphos/late-unknown/commits"):
+			scanned = append(scanned, "late-unknown")
+			_, _ = w.Write([]byte(`[]`))
 		case strings.Contains(r.URL.Path, "/repos/skaphos/sting/commits"):
 			scanned = append(scanned, "sting")
 			_, _ = w.Write([]byte(repoCommitsBody))
@@ -798,10 +808,16 @@ func TestCollectScopeOrgStopsAtReposPushedBeforeWindow(t *testing.T) {
 		t.Fatalf("Count = %d, Commits = %+v, want the one in-window commit", res.Count, res.Commits)
 	}
 	if res.Truncated {
-		t.Error("Truncated = true, want false: pruning dormant repos drops no evidence")
+		t.Error("Truncated = true, want false: nothing gathered was cut short")
 	}
-	if strings.Join(scanned, ",") != "sting,unknown,skewed" {
-		t.Errorf("scanned = %v, want [sting unknown skewed]", scanned)
+	if strings.Join(scanned, ",") != "sting,unknown,skewed,late-unknown" {
+		t.Errorf("scanned = %v, want [sting unknown skewed late-unknown]", scanned)
+	}
+	if len(res.Disclosures) != 1 || res.Disclosures[0].Kind != model.DisclosureDormantReposSkipped {
+		t.Fatalf("Disclosures = %+v, want one %q", res.Disclosures, model.DisclosureDormantReposSkipped)
+	}
+	if !strings.Contains(res.Disclosures[0].Reason, "3 repositories") {
+		t.Errorf("Reason = %q, want it to count the 3 unscanned repositories", res.Disclosures[0].Reason)
 	}
 }
 

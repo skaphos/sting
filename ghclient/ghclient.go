@@ -239,6 +239,7 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 		commits     []model.Commit
 		skipped     []model.SkippedRepo
 		disclosures []model.Disclosure
+		dormant     int
 		err         error
 	)
 	switch q.Scope {
@@ -247,7 +248,7 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 	case model.ScopeRepos:
 		commits, err = c.listRepos(ctx, eq)
 	case model.ScopeOrg:
-		commits, skipped, err = c.listOrg(ctx, eq)
+		commits, skipped, dormant, err = c.listOrg(ctx, eq)
 	default:
 		return model.Result{}, fmt.Errorf("unsupported scope %q", q.Scope)
 	}
@@ -256,6 +257,14 @@ func (c *Client) Collect(ctx context.Context, q model.Query) (model.Result, erro
 	if q.MaxCommits > 0 && len(commits) > q.MaxCommits {
 		commits = commits[:q.MaxCommits]
 		truncated = true
+	}
+	// Repositories left unscanned because they looked dormant are a stated
+	// bound on the result, not a truncation of what was gathered: the
+	// disclosure is added after Truncated is derived so an ordinary org scan
+	// does not read as cut short, while the heuristic is never silent.
+	if dormant > 0 {
+		disclosures = append(disclosures,
+			activity.DormantReposSkipped(dormant, q.Since.Add(-pushedSkewMargin)))
 	}
 
 	// A discovery failure — a rate limit, a request-budget stop, a server error
@@ -439,13 +448,15 @@ func (c *Client) listRepos(ctx context.Context, q model.Query) ([]model.Commit, 
 // failures (rate limits, auth, server errors) still abort, since continuing
 // would only retrip them on every remaining repo. See skipRepoReason.
 //
-// Repositories are requested most-recently-pushed first, and enumeration stops
-// at the first one whose last push predates the window start: a commit dated
-// inside the window cannot have been pushed before the window opened, and every
-// later repository in that order is older still. Without this an org scan paid
-// at least one request per repository in creation order, so a large org spent
-// its whole request budget on dormant repositories and reported no commits at
-// all. A repository with no push timestamp is scanned rather than assumed stale.
+// Repositories are requested most-recently-pushed first, and one whose last
+// push predates the window start is not scanned: a commit dated inside the
+// window is normally pushed after the window opened. Without this an org scan
+// paid at least one request per repository in creation order, so a large org
+// spent its whole request budget on dormant repositories and reported no
+// commits at all. Enumeration of the repository list itself continues past a
+// stale entry, so a repository with no push timestamp is always scanned
+// wherever it appears in the order, and the scan does not depend on the
+// provider honouring the requested sort.
 //
 // The cutoff applies only to default-branch scans. With pull-request discovery
 // on, open PR branches are scanned too, and commits on a PR from a fork never
@@ -453,11 +464,13 @@ func (c *Client) listRepos(ctx context.Context, q model.Query) ([]model.Commit, 
 // PR evidence while looking dormant; every repository is scanned in that mode.
 // A commit's (author-controlled) date can be later than the push that delivered
 // it, e.g. from a skewed clock, so the cutoff sits pushedSkewMargin before the
-// window start rather than at it. The remaining blind spot is a commit dated
-// more than that margin after its push, in a repository not pushed since.
-func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []model.SkippedRepo, error) {
+// window start rather than at it. No margin makes the heuristic exact: a commit
+// dated more than that margin after its push, in a repository not pushed since,
+// is missed. The returned dormant count is therefore disclosed by Collect so the
+// bound is never silent.
+func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []model.SkippedRepo, int, error) {
 	if q.Org == "" {
-		return nil, nil, fmt.Errorf("scope %q requires an org", model.ScopeOrg)
+		return nil, nil, 0, fmt.Errorf("scope %q requires an org", model.ScopeOrg)
 	}
 	opts := &github.RepositoryListByOrgOptions{
 		Sort:        "pushed",
@@ -467,14 +480,16 @@ func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []
 	var (
 		out     []model.Commit
 		skipped []model.SkippedRepo
+		dormant int
 	)
+	cutoff := q.Since.Add(-pushedSkewMargin)
 	for page := 1; ; page++ {
 		if page > maxPages {
-			return out, skipped, fmt.Errorf("list org repos %s: exceeded max pages (%d)", q.Org, maxPages)
+			return out, skipped, dormant, fmt.Errorf("list org repos %s: exceeded max pages (%d)", q.Org, maxPages)
 		}
 		repos, resp, err := c.gh.Repositories.ListByOrg(ctx, q.Org, opts)
 		if err != nil {
-			return out, skipped, apiError("list org repos "+q.Org, err)
+			return out, skipped, dormant, apiError("list org repos "+q.Org, err)
 		}
 		for _, r := range repos {
 			full := r.GetFullName()
@@ -482,12 +497,13 @@ func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []
 			if !ok {
 				continue
 			}
-			if pushed := r.GetPushedAt(); !q.IncludePullRequests && !pushed.IsZero() && pushed.Before(q.Since.Add(-pushedSkewMargin)) {
-				return out, skipped, nil
+			if pushed := r.GetPushedAt(); !q.IncludePullRequests && !pushed.IsZero() && pushed.Before(cutoff) {
+				dormant++
+				continue
 			}
 			repoQuery := remainingQuery(q, len(out))
 			if repoQuery.MaxCommits == 0 && q.MaxCommits > 0 {
-				return out, skipped, nil
+				return out, skipped, dormant, nil
 			}
 			commits, err := c.collectRepo(ctx, owner, repo, repoQuery)
 			out = append(out, commits...)
@@ -496,10 +512,10 @@ func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []
 					skipped = append(skipped, model.SkippedRepo{Repo: full, Reason: reason})
 					continue
 				}
-				return out, skipped, err
+				return out, skipped, dormant, err
 			}
 			if q.MaxCommits > 0 && len(out) >= q.MaxCommits {
-				return out, skipped, nil
+				return out, skipped, dormant, nil
 			}
 		}
 		if resp.NextPage == 0 {
@@ -507,7 +523,7 @@ func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []
 		}
 		opts.Page = resp.NextPage
 	}
-	return out, skipped, nil
+	return out, skipped, dormant, nil
 }
 
 // collectRepo gathers a repo's default-branch commits and, when the query opts
