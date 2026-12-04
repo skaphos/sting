@@ -49,6 +49,9 @@ func TestToolGuidanceSteersTowardCheapScopeAndExplainsBudget(t *testing.T) {
 		}
 		switch def.tool.Name {
 		case "get_commits":
+			if !strings.Contains(d, "100 commits is over 100 requests") {
+				t.Errorf("get_commits must state the per-commit detail cost: %q", d)
+			}
 			if !strings.Contains(d, "GitLab") || !strings.Contains(d, "PR-branch") {
 				t.Errorf("get_commits must limit search to GitHub default-branch work: %q", d)
 			}

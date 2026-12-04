@@ -52,7 +52,7 @@ func TestResolveActivity(t *testing.T) {
 			},
 			check: func(t *testing.T, q model.ActivityQuery) {
 				wantSince := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
-				wantUntil := time.Date(2026, 7, 8, 0, 0, 0, 0, time.UTC)
+				wantUntil := time.Date(2026, 7, 9, 0, 0, 0, 0, time.UTC).Add(-time.Nanosecond)
 				if !q.Since.Equal(wantSince) || !q.Until.Equal(wantUntil) {
 					t.Errorf("window = %v..%v, want %v..%v", q.Since, q.Until, wantSince, wantUntil)
 				}
@@ -288,7 +288,7 @@ func TestResolveActivity(t *testing.T) {
 		{
 			name: "empty window equal bounds is not an error",
 			cfg:  base,
-			req:  config.ActivityRequest{Repo: "o/r", Since: "2026-07-01", Until: "2026-07-01"},
+			req:  config.ActivityRequest{Repo: "o/r", Since: "2026-07-01T00:00:00Z", Until: "2026-07-01T00:00:00Z"},
 			check: func(t *testing.T, q model.ActivityQuery) {
 				if !q.Since.Equal(q.Until) {
 					t.Errorf("expected an empty window, got %v..%v", q.Since, q.Until)

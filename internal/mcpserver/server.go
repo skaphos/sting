@@ -27,10 +27,10 @@ import (
 type GetCommitsInput struct {
 	Provider     string   `json:"provider,omitempty" jsonschema:"source control provider: github (default) or gitlab"`
 	Author       string   `json:"author" jsonschema:"provider username or author string whose commits to retrieve"`
-	Since        string   `json:"since,omitempty" jsonschema:"start of window, RFC3339 or YYYY-MM-DD; if omitted, window is used"`
-	Until        string   `json:"until,omitempty" jsonschema:"end of window, RFC3339 or YYYY-MM-DD; defaults to now"`
+	Since        string   `json:"since,omitempty" jsonschema:"start of window, RFC3339 or YYYY-MM-DD (UTC start of day); if omitted, window is used"`
+	Until        string   `json:"until,omitempty" jsonschema:"end of window, RFC3339 or YYYY-MM-DD (a date covers the whole UTC day); defaults to now"`
 	Window       string   `json:"window,omitempty" jsonschema:"look-back window when since is omitted, e.g. 7d, 2w, 48h; defaults to the server default"`
-	Scope        string   `json:"scope,omitempty" jsonschema:"discovery scope: search (author search; global/public-only unless scoped by org or repos), repos (explicit repo list), or org (enumerate an org's repos). On GitHub, prefer search with org for \"my work in this org\": about 1-10 requests, but it finds only default-branch commits (up to 1000 matches) and never unmerged PR-branch work. GitLab does not support search; use repos or org. repos costs at least 1 request per repo; org costs at least 1 request per repo pushed inside the window; use them for GitLab, when include_prs is needed, or when search reports incomplete or capped results"`
+	Scope        string   `json:"scope,omitempty" jsonschema:"discovery scope: search (author search; global/public-only unless scoped by org or repos), repos (explicit repo list), or org (enumerate an org's repos). On GitHub, prefer search with org for \"my work in this org\": about 1-10 requests, but it finds only default-branch commits (up to 1000 matches, one request per page of results) and never unmerged PR-branch work. GitLab does not support search; use repos or org. repos costs at least 1 request per repo and every commit page is fetched; org pages the repo list most recently pushed first and skips repos not pushed since a day before the window (disclosed as dormant-repos-skipped; not applied with include_prs), so it costs at least 1 request per scanned repo; use them for GitLab, when include_prs is needed, or when search reports incomplete or capped results"`
 	Repos        []string `json:"repos,omitempty" jsonschema:"repository/project targets; required for scope=repos, and narrows GitHub scope=search to those repos (incl. private with access)"`
 	Org          string   `json:"org,omitempty" jsonschema:"organization or GitLab group; required for scope=org, and scopes GitHub scope=search into that org (reaches private repos the token can access)"`
 	IncludeStats *bool    `json:"include_stats,omitempty" jsonschema:"fetch per-commit line additions/deletions; GitHub uses extra API calls, GitLab uses commit-list stats"`
@@ -109,8 +109,9 @@ func toolDefinitions() []toolDefinition {
 				Description: "Retrieve a GitHub or GitLab user's commits over a time window. " +
 					"Returns the commits as structured data plus a Markdown summary so " +
 					"you can describe what the person has been working on. " +
-					"On GitHub, for one person's default-branch work in an org, scope=search with org takes about 1-10 requests but cannot see unmerged PR-branch work; " +
-					"GitLab has no search scope. scope=org costs at least one request per recently pushed repo and more with include_prs. " +
+					"On GitHub, for one person's default-branch work in an org, scope=search with org needs one request per page of matches (at most 10) but cannot see unmerged PR-branch work; " +
+					"GitLab has no search scope. scope=org costs at least one request per repo scanned (dormant repos are skipped and disclosed, except with include_prs) and more with include_prs. " +
+					"include_stats, include_files and include_diffs add at least one request per commit on GitHub (100 commits is over 100 requests), so size max_requests accordingly. " +
 					"max_requests (default 500) caps provider requests; a stop returns partial results marked incomplete.",
 				// The tool only reads from provider APIs; it never mutates anything.
 				// OpenWorldHint is true because it reaches an external service.
@@ -143,7 +144,7 @@ func toolDefinitions() []toolDefinition {
 			},
 		},
 		{
-			tool:     &mcp.Tool{Name: "get_prs", Description: "Report GitHub PR opening, merging, and unmerged-closure actions within an inclusive window. Search requires an author; repos/org may omit it. Defaults to all current states and all drafts. Uses budgeted lifecycle history and discloses coverage gaps. Unrestricted search is public-only. Cost: scope=search (requires an author; with org it takes about 1-10 search requests) or scope=org (lists every org repo, at least 1 request per repo); either adds about 1 lifecycle-history request per PR found. max_requests (default 500) caps requests; a stop returns partial results with a request-budget disclosure: narrow the window, raise max_requests, or, when an author is given, use search with org. Use get_pr_inbox for current work without a date cutoff. No optional detail enrichment or mutations.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(true)}},
+			tool:     &mcp.Tool{Name: "get_prs", Description: "Report GitHub PR opening, merging, and unmerged-closure actions within an inclusive window. Search requires an author, an org, or repos to bound it; repos/org may omit the author. Defaults to all current states and all drafts. Uses budgeted lifecycle history and discloses coverage gaps. Unrestricted search is public-only. Cost: scope=search (requires an author, an org, or repos; with org it takes about 1-10 search requests) or scope=org (lists every org repo, at least 1 request per repo); either adds about 1 lifecycle-history request per PR found. max_requests (default 500) caps requests; a stop returns partial results with a request-budget disclosure: narrow the window, raise max_requests, or use search with an org (and an author if you want one person). Use get_pr_inbox for current work without a date cutoff. No optional detail enrichment or mutations.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(true)}},
 			register: func(server *mcp.Server, tool *mcp.Tool, h *handler) { mcp.AddTool(server, tool, h.getPRs) },
 		},
 		{

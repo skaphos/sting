@@ -18,7 +18,7 @@ type ActivityRequest struct {
 	Repo     string // "owner/name"
 	Ref      string // branch or tag; empty means the default branch
 	Since    string // RFC3339 or YYYY-MM-DD; empty uses Window
-	Until    string // RFC3339 or YYYY-MM-DD; empty means now
+	Until    string // RFC3339 or YYYY-MM-DD (date covers the whole UTC day); empty means now
 	Window   string // look-back (e.g. "7d"); used only when Since is empty
 	Author   string // optional narrowing filter on the commit listing
 

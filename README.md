@@ -565,16 +565,19 @@ On GitHub, for one author's default-branch work in an org, start with
 `--scope search --org acme`: it costs roughly 1-10 requests (up to 1000 matches)
 but is subject to the indexing caveats above and never sees unmerged PR-branch
 work. GitLab has no search scope. When search reports incomplete or capped
-results, on GitLab, or when you need `--include-prs`, use `--scope org --org
+results, on GitLab, or when you need `--prs`, use `--scope org --org
 acme`, which lists commits per repo directly and costs at least one request per
-repo pushed inside the window (more with `--include-prs`). If a run stops at the
+repo pushed inside the window (more with `--prs`). If a run stops at the
 request ceiling, raise `--max-requests` (MCP: `max_requests`) or narrow the
-window; on GitHub without `--include-prs`, search scope with an org also helps.
+window; on GitHub without `--prs`, search scope with an org also helps.
 
 ### Time window
 
 `--window` accepts `7d`, `2w`, `48h`, `30m`, etc. `--since`/`--until` accept
-`YYYY-MM-DD` or RFC3339. `--since` overrides `--window`; `--until` defaults to now.
+`YYYY-MM-DD` (interpreted in UTC) or RFC3339. A date-only `--since` is the start of that UTC day and a
+date-only `--until` covers that whole UTC day (through 23:59:59), so
+`--since 2026-05-01 --until 2026-05-15` includes all of May 15. A value with an explicit time is
+used exactly as given. `--since` overrides `--window`; `--until` defaults to now.
 
 ## Pull request activity
 
@@ -598,8 +601,11 @@ explicit targets for credential-visible private work. `include_prs` on commit qu
 still means commit discovery from open PR branches. PR activity is GitHub-only.
 
 Repository activity also supports `sting prs --scope repos --repos acme/api,acme/web`
-without an author filter. `sting prs --scope org --org acme` enumerates accessible repositories
-and discloses individual unreadable targets. Authentication and rate-limit failures stop
+without an author filter. `sting prs --scope org --org acme` discovers PRs through the search
+index with an `org:` qualifier, so its cost follows the matching PRs rather than the number of
+repositories in the org; it covers credential-visible repositories and, like any search, is
+capped at 1,000 candidates per query and disclosed as `search-capped` when it is. Search scope
+also accepts no author when `--org` or `--repos` bounds it. Authentication and rate-limit failures stop
 collection while preserving evidence. Each scope uses the configured activity window.
 
 ## Personal PR inbox
