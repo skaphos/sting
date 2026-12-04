@@ -12,6 +12,7 @@ import (
 	zkeyring "github.com/zalando/go-keyring"
 
 	"github.com/skaphos/sting/internal/credentials"
+	"github.com/skaphos/sting/internal/keyring"
 )
 
 // TestMain swaps the system keyring for go-keyring's in-memory mock for the
@@ -91,6 +92,35 @@ func TestRunAuthGitLab_WithToken_KeyringUnavailableRequiresConsent(t *testing.T)
 		t.Errorf("must not report success, got:\n%s", out.String())
 	}
 	if strings.Contains(hostsYAML(t, home), "glpat-consent-check") {
+		t.Error("token was written to plaintext hosts.yml without --insecure-storage")
+	}
+}
+
+// A keyring timeout may still store the token later, so the command must not
+// claim the token was not saved; it must tell the user how to recover.
+func TestSaveCredential_KeyringTimeoutIsIndeterminate(t *testing.T) {
+	home := freshKeyring(t)
+	zkeyring.MockInitWithError(&keyring.TimeoutError{})
+
+	cmd, _, _ := newCmd()
+	tok := credentials.Token{Type: credentials.TokenTypeOAuth, AccessToken: "gho-timeout-check", Username: "account-b"}
+	_, err := saveCredential(cmd, credentials.ProviderGitHub, "github.com", tok, false)
+	if err == nil {
+		t.Fatal("expected an error when the keyring write times out")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "not saved") {
+		t.Errorf("a timed-out write is indeterminate and must not be reported as not saved: %v", err)
+	}
+	for _, want := range []string{"did not respond in time", "may still be written", "sting auth logout github --hostname github.com", "--insecure-storage"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error should mention %q, got: %v", want, err)
+		}
+	}
+	if strings.Contains(msg, "gho-timeout-check") {
+		t.Error("error message must not include the token")
+	}
+	if strings.Contains(hostsYAML(t, home), "gho-timeout-check") {
 		t.Error("token was written to plaintext hosts.yml without --insecure-storage")
 	}
 }

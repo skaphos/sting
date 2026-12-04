@@ -140,6 +140,10 @@ you ask it to: re-run the command with `--insecure-storage` to store the token
 unencrypted in `hosts.yml` in sting's config directory (`~/.config/sting/` by
 default), a file readable only by your user.
 
+If the keyring does not respond in time, the login also fails, but the keyring
+may still store the token afterwards. Once the keyring responds, run
+`sting auth logout` for that provider and host and log in again.
+
 ```sh
 sting auth github --insecure-storage
 printf '%s\n' "$GITLAB_PAT" | sting auth gitlab --with-token --insecure-storage

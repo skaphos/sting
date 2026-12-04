@@ -105,6 +105,19 @@ func saveCredential(cmd *cobra.Command, provider credentials.Provider, host stri
 	switch {
 	case err == nil:
 		return usedInsecure, nil
+	case errors.Is(err, credentials.ErrKeyringWriteIndeterminate):
+		// A timed-out keyring write cannot be cancelled and may still land,
+		// replacing the token sting uses for this host while hosts.yml keeps
+		// naming the previous login. Do not claim nothing was saved.
+		//lint:ignore ST1005 user-facing CLI error with proper punctuation and newlines
+		//nolint:staticcheck // ST1005
+		return false, fmt.Errorf(`the system keyring did not respond in time (%v).
+The token may still be written to the keyring after this command exits, and
+would then replace the credential sting currently uses for %s while
+"sting auth status" still names the previous account.
+
+Once the keyring responds, run "sting auth logout %s --hostname %s" and log in
+again. To store the token unencrypted instead, re-run with --insecure-storage.`, err, host, provider, host)
 	case errors.Is(err, credentials.ErrSecureStorageUnavailable):
 		//lint:ignore ST1005 user-facing CLI error with proper punctuation and newlines
 		//nolint:staticcheck // ST1005

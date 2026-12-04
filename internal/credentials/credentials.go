@@ -60,6 +60,14 @@ var errKeyringDisabled = errors.New("keyring backend disabled")
 // stored: the caller must not fall back to plaintext without the user's consent.
 var ErrSecureStorageUnavailable = errors.New("secure credential storage unavailable")
 
+// ErrKeyringWriteIndeterminate accompanies ErrSecureStorageUnavailable when the
+// keyring write timed out. The keyring backend cannot be cancelled, so the write
+// may still complete after Save returns and overwrite the keyring slot of the
+// same token type, while hosts.yml still describes the previous login. Callers
+// must not tell the user the token was not saved; they should advise logging
+// out and in again once the keyring responds.
+var ErrKeyringWriteIndeterminate = errors.New("the keyring write timed out and may still complete")
+
 // ErrStaleCredential marks a Save that stored the new credential, which is now
 // the one Load returns for that host, but could not remove a credential an
 // earlier login left in the system keyring. The old secret is no longer used,
@@ -112,7 +120,9 @@ type Store interface {
 	// Save persists a credential for the given provider + host, replacing any
 	// credential stored earlier for it (either token type, either tier).
 	// secureOnly=true forces an error wrapping ErrSecureStorageUnavailable
-	// instead of falling back to plaintext. An error wrapping ErrStaleCredential
+	// instead of falling back to plaintext (also wrapping
+	// ErrKeyringWriteIndeterminate when the keyring write timed out and may yet
+	// land). An error wrapping ErrStaleCredential
 	// means the new credential was saved and is in effect, but an older one
 	// could not be removed from the keyring.
 	Save(ctx context.Context, provider Provider, host string, tok Token, secureOnly bool) (usedInsecure bool, err error)
@@ -409,6 +419,30 @@ func (s *store) setEntry(composite string, tok Token, tokType TokenType, inFile 
 	}
 }
 
+// snapshotEntry returns a copy of the hosts.yml entry for composite, or nil
+// when there is none, for restoreEntry.
+func (s *store) snapshotEntry(composite string) map[string]string {
+	entry, ok := s.hosts[composite]
+	if !ok {
+		return nil
+	}
+	cp := make(map[string]string, len(entry))
+	for k, v := range entry {
+		cp[k] = v
+	}
+	return cp
+}
+
+// restoreEntry puts back an entry captured by snapshotEntry (nil removes it),
+// so the in-memory record again matches what hosts.yml holds on disk.
+func (s *store) restoreEntry(composite string, prev map[string]string) {
+	if prev == nil {
+		delete(s.hosts, composite)
+		return
+	}
+	s.hosts[composite] = prev
+}
+
 // removeKeyringTokens deletes the given token types from the keyring for a
 // host. A miss counts as success; any other failure is reported wrapped in
 // ErrStaleCredential so the caller can tell the user an old secret remains.
@@ -442,6 +476,10 @@ func (s *store) Save(ctx context.Context, provider Provider, host string, tok To
 	// file-only user without a working keyring, never sees spurious failures.
 	_, hadRecord := s.hosts[composite]
 	hadKeyringCred := isKeyringMarker(s.hosts[composite])
+	// setEntry edits the live in-memory record before hosts.yml is written; keep
+	// a copy so a failed write can put it back and the unsaved credential is
+	// neither returned by Load nor persisted by a later Save for another host.
+	prevEntry := s.snapshotEntry(composite)
 
 	// 1. Try secure storage first (keyring). File-only mode (no backend, or
 	//    NewInsecure) is treated as a keyring failure so the file / secureOnly
@@ -452,12 +490,17 @@ func (s *store) Save(ctx context.Context, provider Provider, host string, tok To
 	}
 	if err != nil {
 		if secureOnly {
+			var timeout *keyring.TimeoutError
+			if errors.As(err, &timeout) {
+				return false, fmt.Errorf("%w: %w: %w", ErrSecureStorageUnavailable, ErrKeyringWriteIndeterminate, err)
+			}
 			return false, fmt.Errorf("%w: %w", ErrSecureStorageUnavailable, err)
 		}
 
 		// 2. Plaintext hosts.yml (strictly under sting dir).
 		s.setEntry(composite, tok, tokType, true)
 		if writeErr := s.saveInsecureHosts(); writeErr != nil {
+			s.restoreEntry(composite, prevEntry)
 			return false, fmt.Errorf("failed to write insecure hosts file: %w", writeErr)
 		}
 		// The file now holds the effective credential. Remove the one an earlier
@@ -474,6 +517,7 @@ func (s *store) Save(ctx context.Context, provider Provider, host string, tok To
 	// file login left there.
 	s.setEntry(composite, tok, tokType, false)
 	if writeErr := s.saveInsecureHosts(); writeErr != nil {
+		s.restoreEntry(composite, prevEntry)
 		return false, fmt.Errorf("credential saved to keyring but failed to write hosts.yml marker: %w", writeErr)
 	}
 

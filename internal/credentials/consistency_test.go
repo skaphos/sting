@@ -278,6 +278,97 @@ func TestLoadFollowsHostsRecordForLegacyState(t *testing.T) {
 	})
 }
 
+// A timed-out keyring write may still land, so secureOnly Save must flag the
+// outcome as indeterminate (and still not touch hosts.yml).
+func TestSaveSecureOnlyTimeoutIsIndeterminate(t *testing.T) {
+	dir := t.TempDir()
+	kr := newMapKeyring()
+	kr.setErr = &keyring.TimeoutError{}
+
+	_, err := WithKeyringForTest(kr, dir).Save(context.Background(), ProviderGitHub, "github.com", Token{AccessToken: "secret"}, true)
+	if !errors.Is(err, ErrSecureStorageUnavailable) || !errors.Is(err, ErrKeyringWriteIndeterminate) {
+		t.Fatalf("expected an indeterminate ErrSecureStorageUnavailable, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "hosts.yml")); !os.IsNotExist(statErr) {
+		t.Errorf("expected no hosts.yml to be written, stat err=%v", statErr)
+	}
+
+	kr.setErr = errors.New("no secret service")
+	_, err = WithKeyringForTest(kr, dir).Save(context.Background(), ProviderGitHub, "github.com", Token{AccessToken: "secret"}, true)
+	if errors.Is(err, ErrKeyringWriteIndeterminate) {
+		t.Errorf("an ordinary keyring failure must not be reported as indeterminate: %v", err)
+	}
+}
+
+// breakHostsWrites makes every later hosts.yml write of s fail by pointing it
+// below a regular file (portable: MkdirAll fails on every OS).
+func breakHostsWrites(t *testing.T, s Store, dir string) {
+	t.Helper()
+	blocker := filepath.Join(dir, "blocker")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.(*store).insecurePath = filepath.Join(blocker, "sub")
+}
+
+// A failed hosts.yml write must not leave the unsaved credential in the
+// store's memory: Load keeps returning the saved one, and a later successful
+// Save for another host must not persist it.
+func TestSaveWriteFailureRestoresPreviousEntry(t *testing.T) {
+	t.Run("file replacement", func(t *testing.T) {
+		dir := t.TempDir()
+		s := WithFilePath(dir)
+		mustSave(t, s, Token{Type: TokenTypeOAuth, AccessToken: "oauth-saved", Username: "account-a"}, false)
+
+		breakHostsWrites(t, s, dir)
+		if _, err := s.Save(context.Background(), ProviderGitHub, "github.com", Token{Type: TokenTypePAT, AccessToken: "pat-unsaved"}, false); err == nil {
+			t.Fatal("expected the hosts.yml write to fail")
+		}
+		if tok, src := mustLoad(t, s); tok.AccessToken != "oauth-saved" || tok.Type != TokenTypeOAuth || tok.Username != "account-a" || src != SourceFile {
+			t.Errorf("expected the saved OAuth token after a failed Save, got type=%s user=%q src=%s", tok.Type, tok.Username, src)
+		}
+
+		s.(*store).insecurePath = dir
+		if _, err := s.Save(context.Background(), ProviderGitLab, "gitlab.com", Token{Type: TokenTypePAT, AccessToken: "other-host"}, false); err != nil {
+			t.Fatalf("Save for another host: %v", err)
+		}
+		if strings.Contains(readHosts(t, dir), "pat-unsaved") {
+			t.Error("the unsaved PAT must not be persisted by a later Save")
+		}
+		if tok, _ := mustLoad(t, WithFilePath(dir)); tok.AccessToken != "oauth-saved" {
+			t.Errorf("expected the saved OAuth token on disk, got type=%s", tok.Type)
+		}
+	})
+
+	t.Run("first login", func(t *testing.T) {
+		dir := t.TempDir()
+		s := WithFilePath(dir)
+		breakHostsWrites(t, s, dir)
+		if _, err := s.Save(context.Background(), ProviderGitHub, "github.com", Token{AccessToken: "unsaved"}, false); err == nil {
+			t.Fatal("expected the hosts.yml write to fail")
+		}
+		if _, _, err := s.Load(context.Background(), ProviderGitHub, "github.com"); !errors.Is(err, ErrNotFound) {
+			t.Errorf("expected ErrNotFound after a failed first Save, got %v", err)
+		}
+	})
+
+	t.Run("keyring marker", func(t *testing.T) {
+		dir := t.TempDir()
+		kr := newMapKeyring()
+		mustSave(t, WithFilePath(dir), Token{Type: TokenTypePAT, AccessToken: "file-saved", Username: "account-a"}, false)
+
+		s := WithKeyringForTest(kr, dir)
+		breakHostsWrites(t, s, dir)
+		if _, err := s.Save(context.Background(), ProviderGitHub, "github.com", Token{Type: TokenTypeOAuth, AccessToken: "keyring-new", Username: "account-b"}, true); err == nil {
+			t.Fatal("expected the hosts.yml marker write to fail")
+		}
+		// In memory the record again matches hosts.yml on disk.
+		if tok, src := mustLoad(t, s); tok.AccessToken != "file-saved" || tok.Username != "account-a" || src != SourceFile {
+			t.Errorf("expected the on-disk file credential, got type=%s user=%q src=%s", tok.Type, tok.Username, src)
+		}
+	})
+}
+
 func writeHosts(t *testing.T, dir, content string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, "hosts.yml"), []byte(content), 0o600); err != nil {
