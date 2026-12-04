@@ -739,12 +739,16 @@ func TestNewPerPageClamping(t *testing.T) {
 // asks for repositories most-recently-pushed first and stops at the first one
 // last pushed before the window opened, instead of spending a request on every
 // dormant repository in the org. A repository without a push timestamp is still
-// scanned, and the page after the stale repository is never fetched.
+// scanned, and the page after the stale repository is never fetched. A
+// repository pushed shortly before the window opened is also still scanned,
+// because a commit from a skewed clock can be dated inside the window even
+// though its push was not.
 func TestCollectScopeOrgStopsAtReposPushedBeforeWindow(t *testing.T) {
 	const repos = `[
 		{"full_name":"skaphos/sting","pushed_at":"2026-05-21T12:00:00Z"},
 		{"full_name":"skaphos/unknown"},
-		{"full_name":"skaphos/dormant","pushed_at":"2024-01-01T00:00:00Z"},
+		{"full_name":"skaphos/skewed","pushed_at":"2026-05-19T23:59:00Z"},
+		{"full_name":"skaphos/dormant","pushed_at":"2026-05-18T23:59:00Z"},
 		{"full_name":"skaphos/older","pushed_at":"2023-01-01T00:00:00Z"}
 	]`
 	var scanned []string
@@ -768,6 +772,9 @@ func TestCollectScopeOrgStopsAtReposPushedBeforeWindow(t *testing.T) {
 			_, _ = w.Write([]byte(repoCommitsBody))
 		case strings.Contains(r.URL.Path, "/repos/skaphos/unknown/commits"):
 			scanned = append(scanned, "unknown")
+			_, _ = w.Write([]byte(`[]`))
+		case strings.Contains(r.URL.Path, "/repos/skaphos/skewed/commits"):
+			scanned = append(scanned, "skewed")
 			_, _ = w.Write([]byte(`[]`))
 		default:
 			t.Errorf("unexpected path %q (dormant repos must not be scanned)", r.URL.Path)
@@ -793,8 +800,8 @@ func TestCollectScopeOrgStopsAtReposPushedBeforeWindow(t *testing.T) {
 	if res.Truncated {
 		t.Error("Truncated = true, want false: pruning dormant repos drops no evidence")
 	}
-	if strings.Join(scanned, ",") != "sting,unknown" {
-		t.Errorf("scanned = %v, want [sting unknown]", scanned)
+	if strings.Join(scanned, ",") != "sting,unknown,skewed" {
+		t.Errorf("scanned = %v, want [sting unknown skewed]", scanned)
 	}
 }
 

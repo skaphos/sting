@@ -31,6 +31,14 @@ const httpTimeout = 30 * time.Second
 // realistic page count for a single query.
 const maxPages = 10000
 
+// pushedSkewMargin widens the org-scan push-time cutoff. A commit's date is set
+// by the machine that made it, not by the push that delivered it, so a commit
+// from a clock running ahead (or pushed minutes before the window opens with a
+// date just inside it) can sit in a repository whose last push predates the
+// window start. Repositories pushed within this margin before the window are
+// still scanned, so only a clock more than a day ahead can hide a commit.
+const pushedSkewMargin = 24 * time.Hour
+
 // defaultConcurrency bounds how many per-commit detail requests (GetCommit) run
 // at once when enriching a result with stats/files/diffs. GitHub has no batch
 // endpoint for commit detail, so a large author history otherwise costs one
@@ -443,9 +451,10 @@ func (c *Client) listRepos(ctx context.Context, q model.Query) ([]model.Commit, 
 // on, open PR branches are scanned too, and commits on a PR from a fork never
 // update the base repository's pushed_at, so a repository can carry in-window
 // PR evidence while looking dormant; every repository is scanned in that mode.
-// The remaining blind spot is a commit whose (author-controlled) date is later
-// than the push that delivered it, e.g. from a skewed clock: such a commit can
-// be missed in a repository whose last push predates the window.
+// A commit's (author-controlled) date can be later than the push that delivered
+// it, e.g. from a skewed clock, so the cutoff sits pushedSkewMargin before the
+// window start rather than at it. The remaining blind spot is a commit dated
+// more than that margin after its push, in a repository not pushed since.
 func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []model.SkippedRepo, error) {
 	if q.Org == "" {
 		return nil, nil, fmt.Errorf("scope %q requires an org", model.ScopeOrg)
@@ -473,7 +482,7 @@ func (c *Client) listOrg(ctx context.Context, q model.Query) ([]model.Commit, []
 			if !ok {
 				continue
 			}
-			if pushed := r.GetPushedAt(); !q.IncludePullRequests && !pushed.IsZero() && pushed.Before(q.Since) {
+			if pushed := r.GetPushedAt(); !q.IncludePullRequests && !pushed.IsZero() && pushed.Before(q.Since.Add(-pushedSkewMargin)) {
 				return out, skipped, nil
 			}
 			repoQuery := remainingQuery(q, len(out))
