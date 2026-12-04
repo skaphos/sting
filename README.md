@@ -518,6 +518,22 @@ retrip them on every remaining repo. The GitLab `org` scope skips unreadable
 projects the same way. The explicit `repos` scope does **not** skip: a repo you
 named yourself fails loudly so a typo or access gap is not silently dropped.
 
+To keep a GitHub `org` scan within the request budget in a large org, sting
+lists repositories most-recently-pushed first and does not look inside a
+repository whose last push is more than 24 hours before the window start: a
+commit inside the window is normally pushed after the window opens. This is a
+heuristic, not a guarantee. A commit whose date is later than the push that
+delivered it by more than that margin (for example from a badly skewed clock)
+is missed if its repository has not been pushed since. Whenever repositories
+are left unscanned, the result carries a `dormant-repos-skipped` disclosure
+with their count; it states a bound and does not mark the result `truncated`.
+Two cases are never skipped: a repository that reports no push time, and every
+repository when pull-request discovery is on (`--prs` / `include_prs`), because
+commits on a pull request from a fork do not update the base repository's push
+time. The explicit `repos`
+scope does not apply the heuristic at all, so use it to rule the blind spot out
+for a specific repository.
+
 #### Searching private orgs
 
 A bare `search` is a global author query, which GitHub limits to **public**
@@ -577,8 +593,11 @@ explicit targets for credential-visible private work. `include_prs` on commit qu
 still means commit discovery from open PR branches. PR activity is GitHub-only.
 
 Repository activity also supports `sting prs --scope repos --repos acme/api,acme/web`
-without an author filter. `sting prs --scope org --org acme` enumerates accessible repositories
-and discloses individual unreadable targets. Authentication and rate-limit failures stop
+without an author filter. `sting prs --scope org --org acme` discovers PRs through the search
+index with an `org:` qualifier, so its cost follows the matching PRs rather than the number of
+repositories in the org; it covers credential-visible repositories and, like any search, is
+capped at 1,000 candidates per query and disclosed as `search-capped` when it is. Search scope
+also accepts no author when `--org` or `--repos` bounds it. Authentication and rate-limit failures stop
 collection while preserving evidence. Each scope uses the configured activity window.
 
 ## Personal PR inbox

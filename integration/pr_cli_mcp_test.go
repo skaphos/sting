@@ -251,6 +251,10 @@ func prIntegrationProvider(t *testing.T, mode string, w http.ResponseWriter, r *
 		return
 	}
 	if path == "/orgs/acme/repos" {
+		// Only the inbox still enumerates; PR activity discovers org PRs by search.
+		if mode != "inbox" {
+			t.Errorf("PR activity enumerated organization repositories")
+		}
 		write([]any{map[string]any{"full_name": "acme/api", "private": true}})
 		return
 	}

@@ -25,7 +25,13 @@ func (c *Client) CollectPRs(ctx context.Context, q model.PRQuery) (model.PRResul
 		return model.PRResult{}, err
 	}
 	result := model.PRResult{SchemaVersion: model.PRSchemaVersion, Workflow: "pr-activity", Provider: model.ProviderGitHub, GeneratedAt: time.Now().UTC(), Query: q, PRs: []model.PRActivityEntry{}}
-	s.selectionNotes(q.Scope, q.Repos, q.Org)
+	// Org scope discovers through the search index (org:<login>), so the
+	// selection note describes search with credential visibility.
+	discovery := q.Scope
+	if discovery == model.ScopeOrg {
+		discovery = model.ScopeSearch
+	}
+	s.selectionNotes(discovery, q.Repos, q.Org)
 	if q.Author != "" {
 		s.note("role", "Author-filtered activity: role=author selects PRs opened by "+q.Author+".", "", 0)
 	} else {
@@ -38,9 +44,16 @@ func (c *Client) CollectPRs(ctx context.Context, q model.PRQuery) (model.PRResul
 	entries := map[string]model.PRActivityEntry{}
 	seen := map[string]bool{}
 	process := func(page []model.PullRequest) error { return s.activityPage(ctx, q, page, entries, seen) }
-	if q.Scope == model.ScopeSearch {
+	if discovery == model.ScopeSearch {
 		var queries []string
-		queries, err = activitySearchQueries(q)
+		if q.Scope == model.ScopeSearch && q.Author != "" {
+			queries, err = activitySearchQueries(q)
+		} else {
+			queries, err = windowSearchQueries(q)
+			if q.TimeBasis == model.PRTimeAny || q.TimeBasis == model.PRTimeClosed {
+				s.note("time-basis", "Discovery searches PRs updated since the day before the window start; opening, merging, closing, and reopening each advance that timestamp.", "", 0)
+			}
+		}
 		if err == nil {
 			err = s.searchActivity(ctx, queries, q, entries, process)
 		}
@@ -118,6 +131,43 @@ func activitySearchQueries(q model.PRQuery) ([]string, error) {
 		base += "created:<=" + until
 	} else {
 		base += string(q.TimeBasis) + ":" + q.Since.UTC().AddDate(0, 0, -1).Format("2006-01-02") + ".." + until
+	}
+	return prSearchChunks(base, q.Repos, q.Org)
+}
+
+// windowSearchQueries discovers org-scope activity, and author-less search
+// bounded by an org or repos, so the cost follows the matching PRs rather than
+// the number of repositories. Every qualifying action advances updated_at
+// (see prBeforeWindow), so updated:>= bounds the any and closed bases; pruning
+// repositories by push time would not, because closing or reopening is not a
+// push. State and draft qualifiers only narrow candidates: prFilter still
+// applies the authoritative check. Dates widen by a day to absorb the
+// index's day granularity; the window is enforced on the returned records.
+func windowSearchQueries(q model.PRQuery) ([]string, error) {
+	base := "is:pr"
+	if q.Author != "" {
+		base += " author:" + q.Author
+	}
+	since := q.Since.UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	until := q.Until.UTC().AddDate(0, 0, 1).Format("2006-01-02")
+	if q.TimeBasis == model.PRTimeAny || q.TimeBasis == model.PRTimeClosed {
+		base += " created:<=" + until + " updated:>=" + since
+	} else {
+		base += " " + string(q.TimeBasis) + ":" + since + ".." + until
+	}
+	switch q.State {
+	case model.PRStateOpen:
+		base += " is:open"
+	case model.PRStateMerged:
+		base += " is:merged"
+	case model.PRStateClosed:
+		base += " is:closed is:unmerged"
+	}
+	switch q.Draft {
+	case model.PRDraftOnly:
+		base += " draft:true"
+	case model.PRDraftExclude:
+		base += " draft:false"
 	}
 	return prSearchChunks(base, q.Repos, q.Org)
 }
