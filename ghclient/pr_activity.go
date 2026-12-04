@@ -55,15 +55,26 @@ func (c *Client) CollectPRs(ctx context.Context, q model.PRQuery) (model.PRResul
 			}
 		}
 		if err == nil {
+			s.discoveryBounded = q.TimeBasis == model.PRTimeAny || q.TimeBasis == model.PRTimeClosed
 			err = s.searchActivity(ctx, queries, q, entries, process)
 		}
 	} else {
 		stop := func() bool { return q.MaxPRs > 0 && len(entries) >= q.MaxPRs }
-		err = s.walkPRRepos(ctx, q.Scope, q.Repos, q.Org, func(repo string) error { _, e := s.listPRPages(ctx, repo, "all", process, stop); return e }, stop)
+		err = s.walkPRRepos(ctx, q.Scope, q.Repos, q.Org, func(repo string) error {
+			_, e := s.listPRPagesSince(ctx, repo, "all", q.Since, process, stop)
+			return e
+		}, stop)
 	}
 	err = s.stop(err, "collect PR activity", "")
-	if s.beforeWindow > 0 {
-		s.note("history-bounded", fmt.Sprintf("Skipped lifecycle history for %d record(s) last updated before the window start; opening, merging, closing, and reopening each advance that timestamp.", s.beforeWindow), "", 0)
+	if s.beforeWindow > 0 || s.discoveryBounded {
+		parts := []string{}
+		if s.beforeWindow > 0 {
+			parts = append(parts, fmt.Sprintf("Skipped lifecycle history for %d record(s) last updated before the window start", s.beforeWindow))
+		}
+		if s.discoveryBounded {
+			parts = append(parts, "Discovery did not read records last updated before the window start")
+		}
+		s.note("history-bounded", strings.Join(parts, "; ")+"; opening, merging, closing, and reopening each advance that timestamp.", "", 0)
 	}
 	for _, entry := range entries {
 		result.PRs = append(result.PRs, entry)
@@ -124,13 +135,20 @@ func (s *prSession) selectionNotes(scope model.Scope, repos []string, org string
 	}
 	s.note("visibility", method+"; "+visibility+".", "", 0)
 }
+
+// activitySearchQueries bounds the lifecycle bases below by updated_at, the
+// prBeforeWindow invariant, so cost tracks PRs touched since the window start
+// rather than the author's whole history. There is no upper updated bound: a
+// PR changed after the window can still hold an in-window action (FR-023).
+// Both date bounds keep a one-day margin for the qualifier's date granularity.
 func activitySearchQueries(q model.PRQuery) ([]string, error) {
 	base := "is:pr author:" + q.Author + " "
+	since := q.Since.UTC().AddDate(0, 0, -1).Format("2006-01-02")
 	until := q.Until.UTC().AddDate(0, 0, 1).Format("2006-01-02")
 	if q.TimeBasis == model.PRTimeAny || q.TimeBasis == model.PRTimeClosed {
-		base += "created:<=" + until
+		base += "created:<=" + until + " updated:>=" + since
 	} else {
-		base += string(q.TimeBasis) + ":" + q.Since.UTC().AddDate(0, 0, -1).Format("2006-01-02") + ".." + until
+		base += string(q.TimeBasis) + ":" + since + ".." + until
 	}
 	return prSearchChunks(base, q.Repos, q.Org)
 }
@@ -331,11 +349,13 @@ func (s *prSession) activityPage(ctx context.Context, q model.PRQuery, page []mo
 		}
 		s.missingMetadata(p)
 		candidates = append(candidates, p)
-		matches := selectedPRMatches(recordPRMatches(p), q)
-		if match && len(matches) > 0 {
-			s.admitActivity(q, entries, model.PRActivityEntry{PR: p, Matches: matches, MatchesComplete: !prHistoryNeeded(p, q)})
-		}
 	}
+	// Candidates are admitted in page order, the discovery order, whether their
+	// match comes from the record or from lifecycle history, so the max_prs cap
+	// keeps the same records whatever the page size. Once a history read fails
+	// no further reads are issued, but later candidates still keep the matches
+	// their own record proves, marked incomplete.
+	var stopped error
 	for _, p := range candidates {
 		id := prIdentity(p)
 		_, retained := entries[id]
@@ -347,6 +367,12 @@ func (s *prSession) activityPage(ctx context.Context, q model.PRQuery, page []mo
 		complete := true
 		var err error
 		if prHistoryNeeded(p, q) {
+			if stopped != nil {
+				if match, _ := prFilter(p, q); match && len(matches) > 0 {
+					s.admitActivity(q, entries, model.PRActivityEntry{PR: p, Matches: matches, MatchesComplete: false})
+				}
+				continue
+			}
 			p, matches, complete, err = s.history(ctx, p, q)
 		}
 		match, known := prFilter(p, q)
@@ -368,10 +394,10 @@ func (s *prSession) activityPage(ctx context.Context, q model.PRQuery, page []mo
 			delete(entries, id)
 		}
 		if err != nil {
-			return err
+			stopped = err
 		}
 	}
-	return nil
+	return stopped
 }
 func (s *prSession) admitActivity(q model.PRQuery, entries map[string]model.PRActivityEntry, entry model.PRActivityEntry) {
 	id := prIdentity(entry.PR)
