@@ -20,15 +20,22 @@ import (
 func TestPRActivitySkipsHistoryForRecordsBeforeWindow(t *testing.T) {
 	const total = 600
 	events := 0
+	listed := []int{}
 	f := newPRFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/pulls") {
+			if got := r.URL.Query().Get("sort") + " " + r.URL.Query().Get("direction"); got != "updated desc" {
+				t.Errorf("listing order = %q, want updated desc", got)
+			}
 			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 			if page == 0 {
 				page = 1
 			}
+			listed = append(listed, page)
 			items := []any{}
 			for i := 0; i < 100; i++ {
-				n := (page-1)*100 + i + 1
+				// Served most recently updated first, as sort=updated
+				// returns them: the in-window PR leads the first page.
+				n := total - ((page-1)*100 + i)
 				p := prPayload(n)
 				p["created_at"] = fmt.Sprintf("2024-01-01T00:%02d:00Z", 59-(n%60))
 				p["updated_at"] = "2024-02-01T00:00:00Z"
@@ -71,9 +78,14 @@ func TestPRActivitySkipsHistoryForRecordsBeforeWindow(t *testing.T) {
 	if got.Truncated || !got.Coverage.DiscoveryComplete || !got.Coverage.EvidenceComplete {
 		t.Fatalf("complete collection reported as partial: %+v", got.Coverage)
 	}
-	// Six listing pages plus one lifecycle read for the single live candidate.
-	if events != 1 || got.Cost.HistoryRequests != 1 || got.Cost.Consumed != 7 {
-		t.Fatalf("stale records cost lifecycle requests: events=%d cost=%+v", events, got.Cost)
+	// One listing page plus one lifecycle read for the single live candidate:
+	// the first page already reaches records updated before the window, so
+	// the five pages behind it are never requested.
+	if len(listed) != 1 || listed[0] != 1 {
+		t.Fatalf("listing paged past the window start: pages=%v", listed)
+	}
+	if events != 1 || got.Cost.HistoryRequests != 1 || got.Cost.Consumed != 2 {
+		t.Fatalf("stale records cost requests: events=%d cost=%+v", events, got.Cost)
 	}
 	// The bound rests on an inference about update timestamps, so the report
 	// states that it was applied and to how many records (research R2).
@@ -81,7 +93,7 @@ func TestPRActivitySkipsHistoryForRecordsBeforeWindow(t *testing.T) {
 	for _, d := range got.Disclosures {
 		if d.Kind == "history-bounded" {
 			bounded++
-			if !strings.Contains(d.Reason, fmt.Sprintf("%d record(s)", total-1)) {
+			if !strings.Contains(d.Reason, "99 record(s)") || !strings.Contains(d.Reason, "Discovery did not read") {
 				t.Errorf("history bound not quantified: %q", d.Reason)
 			}
 		}
@@ -240,5 +252,133 @@ func TestPRRoleDisclosureDistinguishesAuthorFilter(t *testing.T) {
 		if !found {
 			t.Fatalf("author=%q missing role disclosure %q: %+v", author, want, got.Disclosures)
 		}
+	}
+}
+
+// collectWindowFixture lists one page of records for acme/api, answers every
+// lifecycle read with events, and returns the result and the lifecycle reads.
+func collectWindowFixture(t *testing.T, req config.PRRequest, records []any, events []any) (model.PRResult, int) {
+	t.Helper()
+	reads := 0
+	f := newPRFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pulls") {
+			prJSON(t, w, records)
+			return
+		}
+		reads++
+		prJSON(t, w, events)
+	})
+	c, err := New("", f.server.URL+"/", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Scope, req.Repos = "repos", []string{"acme/api"}
+	q, err := config.Default().ResolvePRs(req, prClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.CollectPRs(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got, reads
+}
+
+// Records closed or merged before the window start, then touched again inside
+// or after it, hold no lifecycle occurrence in the window under any basis but
+// updated, so they are rejected without a lifecycle request.
+func TestPRActivitySkipsHistoryForRecordsClosedBeforeWindow(t *testing.T) {
+	closed := prPayload(1)
+	closed["state"], closed["created_at"], closed["closed_at"] = "closed", "2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z"
+	closed["updated_at"] = "2026-08-24T12:00:00Z" // a later comment
+	merged := prPayload(2)
+	merged["state"], merged["created_at"], merged["closed_at"], merged["merged_at"] = "closed", "2026-01-01T00:00:00Z", "2026-03-01T00:00:00Z", "2026-03-01T00:00:00Z"
+	merged["updated_at"] = "2026-08-30T12:00:00Z" // after the window too
+	for _, basis := range []string{"any", "closed", "merged", "created"} {
+		for _, state := range []string{"", "closed", "merged"} {
+			if basis == "merged" && state == "closed" {
+				continue // rejected by query resolution
+			}
+			got, reads := collectWindowFixture(t, config.PRRequest{TimeBasis: basis, State: state}, []any{closed, merged}, []any{prEvent(9, "closed", "2026-08-20T12:00:00Z")})
+			if reads != 0 || got.Cost.HistoryRequests != 0 {
+				t.Errorf("basis=%s state=%q: spent %d lifecycle requests on decided records", basis, state, reads)
+			}
+			if got.Count != 0 || got.Truncated || !got.Coverage.EvidenceComplete {
+				t.Errorf("basis=%s state=%q: closed-before-window records selected: %+v", basis, state, got)
+			}
+		}
+	}
+	// The updated basis matches updated_at itself, which is inside the window.
+	got, _ := collectWindowFixture(t, config.PRRequest{TimeBasis: "updated"}, []any{closed, merged}, []any{})
+	if got.Count != 1 || got.PRs[0].PR.Number != 1 {
+		t.Fatalf("updated basis lost the in-window update: %+v", got.PRs)
+	}
+}
+
+// A closure at or after the window start leaves the record undecided, so its
+// lifecycle is still read and earlier in-window closures are still reported.
+func TestPRActivityKeepsHistoryForRecordsClosedAfterWindow(t *testing.T) {
+	p := prPayload(1)
+	p["state"], p["created_at"], p["closed_at"], p["updated_at"] = "closed", "2026-01-01T00:00:00Z", "2026-08-30T12:00:00Z", "2026-08-30T12:00:00Z"
+	events := []any{
+		prEvent(1, "closed", "2026-08-20T12:00:00Z"),
+		prEvent(2, "reopened", "2026-08-21T12:00:00Z"),
+		prEvent(3, "closed", "2026-08-30T12:00:00Z"),
+	}
+	for _, basis := range []string{"any", "closed"} {
+		got, reads := collectWindowFixture(t, config.PRRequest{TimeBasis: basis}, []any{p}, events)
+		if reads != 1 || got.Count != 1 || len(got.PRs[0].Matches) != 1 || got.PRs[0].Matches[0].ID != "event:1" || !got.PRs[0].MatchesComplete {
+			t.Fatalf("basis=%s: in-window closure lost: reads=%d %+v", basis, reads, got.PRs)
+		}
+	}
+}
+
+// Under the merged basis a record whose state is known to be open or closed
+// without merging has no merge to find; one whose state is unknown still needs
+// its lifecycle to establish whether and when it merged.
+func TestPRActivityMergedBasisSkipsHistoryWhenStateDecides(t *testing.T) {
+	open := prPayload(1)
+	open["created_at"], open["updated_at"] = "2026-08-20T12:00:00Z", "2026-08-30T12:00:00Z"
+	closed := prPayload(2)
+	closed["state"], closed["created_at"], closed["closed_at"], closed["updated_at"] = "closed", "2026-08-20T12:00:00Z", "2026-08-21T12:00:00Z", "2026-08-21T12:00:00Z"
+	merged := prPayload(3)
+	merged["state"], merged["created_at"], merged["closed_at"], merged["merged_at"] = "closed", "2026-08-20T12:00:00Z", "2026-08-22T12:00:00Z", "2026-08-22T12:00:00Z"
+	merged["updated_at"] = "2026-08-22T12:00:00Z"
+	got, reads := collectWindowFixture(t, config.PRRequest{TimeBasis: "merged"}, []any{open, closed, merged}, []any{prEvent(9, "merged", "2026-08-22T12:00:00Z")})
+	if reads != 0 || got.Cost.HistoryRequests != 0 {
+		t.Fatalf("merged basis spent %d lifecycle requests on decided records", reads)
+	}
+	if got.Count != 1 || got.PRs[0].PR.Number != 3 || !got.PRs[0].MatchesComplete || got.PRs[0].Matches[0].Kind != "merged" {
+		t.Fatalf("merged basis selection changed: %+v", got.PRs)
+	}
+
+	// A search record closed without merged_at has an unknown state.
+	reads = 0
+	f := newPRFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/search/issues" {
+			p := prPayload(4)
+			p["state"], p["created_at"], p["closed_at"], p["updated_at"] = "closed", "2026-08-20T12:00:00Z", "2026-08-22T12:00:00Z", "2026-08-22T12:00:00Z"
+			p["repository_url"] = "https://api.github.com/repos/acme/api"
+			p["pull_request"] = map[string]any{}
+			prJSON(t, w, map[string]any{"total_count": 1, "items": []any{p}})
+			return
+		}
+		reads++
+		prJSON(t, w, []any{prEvent(5, "merged", "2026-08-22T12:00:00Z"), prEvent(6, "closed", "2026-08-22T12:00:00Z")})
+	})
+	c, err := New("", f.server.URL+"/", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := config.Default().ResolvePRs(config.PRRequest{Author: "octocat", TimeBasis: "merged"}, prClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = c.CollectPRs(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 || got.Count != 1 || *got.PRs[0].PR.State != model.PRStateMerged || got.PRs[0].Matches[0].ID != "event:5" {
+		t.Fatalf("unknown-state record lost its merge: reads=%d %+v", reads, got.PRs)
 	}
 }

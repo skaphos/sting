@@ -31,7 +31,7 @@ type GetRepoActivityInput struct {
 	IncludeDiffs  *bool  `json:"include_diffs,omitempty" jsonschema:"opt in to bounded patch text in the change set; defaults to false"`
 	MaxDiffBytes  int    `json:"max_diff_bytes,omitempty" jsonschema:"patch byte cap when include_diffs is true; defaults to server config"`
 	EnrichCommits *int   `json:"enrich_commits,omitempty" jsonschema:"fetch per-commit file data for this many of the newest commits, enabling observed (rather than inferred) path attribution; costs at least one request each; defaults to 0"`
-	MaxRequests   *int   `json:"max_requests,omitempty" jsonschema:"cap provider requests for this call; defaults to the server default of 500; set 0 only for an intentional uncapped run"`
+	MaxRequests   *int   `json:"max_requests,omitempty" jsonschema:"cap provider requests for this call; defaults to the server default of 500; set 0 only for an intentional uncapped run. Reaching the cap returns what was gathered with a budget disclosure: raise max_requests, narrow the window, or lower enrich_commits"`
 	EstimateOnly  bool   `json:"estimate_only,omitempty" jsonschema:"report projected cost and remaining quota without gathering evidence"`
 }
 

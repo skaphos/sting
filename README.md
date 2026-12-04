@@ -18,8 +18,8 @@ PR work. Return structured evidence to an LLM agent or a terminal.
   with your agent runtimes (Claude Code, Codex, OpenCode, Grok).
 
 Configuration is resolved with [viper] (`defaults < config file < env < flags`),
-so dedicated read-only PATs can live in sting's own config instead of relying on
-ambient provider tokens.
+so dedicated PATs (ideally fine-grained, read-only) can live in sting's own
+config instead of relying on ambient provider tokens.
 
 ## Install
 
@@ -129,6 +129,15 @@ sting auth gitlab --hostname gitlab.example.com --client-id <YOUR_ID>
 sting auth login github
 sting auth login gitlab
 ```
+
+> **GitHub token permissions.** sting only reads data, but the GitHub OAuth login
+> requests the classic `repo` scope, which is the narrowest classic scope that
+> reaches private repositories and which also grants **write** access that sting
+> never uses. If you want least privilege, use a **fine-grained personal access
+> token** with read-only repository permissions instead (Metadata, Contents, and
+> Pull requests, all set to Read) through the dedicated-token path (`STING_TOKEN`,
+> `--token`, or `token` in the config file). See
+> [Scopes Sting Needs](docs/oauth-app-registration.md#scopes-sting-needs).
 
 After authenticating you can check status or log out:
 
@@ -325,7 +334,7 @@ sting --author mfacenet --window 7d
 # JSON for piping into other tools.
 sting --author mfacenet --window 7d -o json
 
-# Within specific repos (most complete; works on private repos with a token).
+# Within specific repos (works on private repos with a token).
 sting --author mfacenet --scope repos --repos skaphos/sting,skaphos/other
 
 # Across every repo in an org.
@@ -497,8 +506,8 @@ commits omitted by the provider. See the
 | provider | scope    | how it finds commits                                             | notes                                               |
 |----------|----------|------------------------------------------------------------------|-----------------------------------------------------|
 | GitHub   | `search` | GitHub commit search by `author:` (or `author-email:` for emails) | global (public-only) unless scoped; 1000-result cap |
-| GitHub   | `repos`  | lists commits in each `owner/repo` you name, filtered by author  | most complete; supports private repos with a token  |
-| GitHub   | `org`    | enumerates an org's repos, then lists commits in each            | needs org read access for private repos             |
+| GitHub   | `repos`  | lists commits in each `owner/repo` you name, filtered by author  | 1+ request per repo; private repos with a token     |
+| GitHub   | `org`    | enumerates an org's repos, then lists commits in each            | 1+ request per recently pushed repo; needs org read |
 | GitLab   | `repos`  | lists commits in each `group/project` or project ID              | supports nested group paths; GitLab search not used |
 | GitLab   | `org`    | treats `org` as a GitLab group and includes subgroup projects     | needs group/project read access for private data    |
 
@@ -569,10 +578,15 @@ Two requirements for any private-org result:
 - **Indexing** — commit search only covers default branches and skips commits
   attributed to an email not linked to the GitHub account.
 
-For the **most complete** private-org coverage (not limited by the search
-index), prefer `--scope org --org Alaska-Airlines-Shared`, which lists commits
-per repo directly. `search --org` is faster (one query vs. per-repo listings)
-but subject to the indexing caveats above.
+On GitHub, for one author's default-branch work in an org, start with
+`--scope search --org acme`: it costs roughly 1-10 requests (up to 1000 matches)
+but is subject to the indexing caveats above and never sees unmerged PR-branch
+work. GitLab has no search scope. When search reports incomplete or capped
+results, on GitLab, or when you need `--prs`, use `--scope org --org
+acme`, which lists commits per repo directly and costs at least one request per
+repo pushed inside the window (more with `--prs`). If a run stops at the
+request ceiling, raise `--max-requests` (MCP: `max_requests`) or narrow the
+window; on GitHub without `--prs`, search scope with an org also helps.
 
 ### Time window
 
@@ -595,8 +609,14 @@ request costs, and separate discovery/evidence completeness. Defaults are 100 PR
 500 requests; explicit zero disables the selected cap. Lifecycle history uses extra
 budgeted requests per candidate whose record could still hold an in-window action; a PR last
 updated before the window is skipped without a request, because opening, merging, closing, and
-reopening each advance that timestamp. Runs that skip records this way say so, and how many,
-in a `history-bounded` disclosure. Optional PR details, diffs, and checks are not fetched.
+reopening each advance that timestamp. Discovery uses the same bound: search adds an
+`updated:>=` qualifier (window start less one day) and repository listings page by most recent
+update, stopping at the first record last updated before the window, so cost tracks PRs touched
+since the window start rather than the whole history. Runs that skip records this way say so,
+and how many history reads were skipped, in a `history-bounded` disclosure. A PR closed or
+merged before the window start is also skipped without a request under every time basis except
+`updated`, and under `--time-basis merged` a PR known to be open or closed without merging
+needs no history. Optional PR details, diffs, and checks are not fetched.
 Every disclosure carries a `next_action` when a safe one exists, and unavailable optional
 metadata is summarized once per field set, with per-record detail in each `missing_fields`.
 Unrestricted search is public-only and subject to GitHub search coverage limits. Use

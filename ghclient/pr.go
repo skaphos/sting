@@ -23,9 +23,12 @@ type prSession struct {
 	client       *Client
 	missingMeta  map[string]int
 	beforeWindow int
-	counts       model.PRCostReport
-	coverage     model.PRCoverage
-	disclosures  []model.PRDisclosure
+	// discoveryBounded records that discovery itself, not only history, relied
+	// on the prBeforeWindow invariant to leave stale records unread.
+	discoveryBounded bool
+	counts           model.PRCostReport
+	coverage         model.PRCoverage
+	disclosures      []model.PRDisclosure
 }
 
 func (c *Client) newPRSession(limit int) (*prSession, error) {
@@ -71,7 +74,7 @@ func (s *prSession) note(kind, reason, repo string, number int) {
 func prNextAction(kind string) string {
 	switch kind {
 	case "request-budget":
-		return "Raise max_requests or narrow the targets, then re-run."
+		return "Raise max_requests (--max-requests on the CLI), narrow the targets (for windowed PR activity, also the window), or, for windowed PR activity by one author, use search scope with an org, then re-run."
 	case "result-limit":
 		return "Raise max_prs or narrow the targets to collect the remaining PRs."
 	case "search-capped":
@@ -284,8 +287,21 @@ func prMissing(p model.PullRequest) (model.PullRequest, bool) {
 // listPRPages preserves already processed pages on errors; complete means the
 // provider's pagination was exhausted, not merely that the result cap was met.
 func (s *prSession) listPRPages(ctx context.Context, repo, state string, process func([]model.PullRequest) error, stop func() bool) (bool, error) {
+	return s.listPRPagesSince(ctx, repo, state, time.Time{}, process, stop)
+}
+
+// listPRPagesSince lists by most recent update when since is set and stops once
+// a page reaches a record last updated before it: by the prBeforeWindow
+// invariant no later page can hold an in-window action, so the listing is
+// complete there. Each page is processed in that same update order, so the
+// max_prs cap keeps the most recently updated records. A zero since keeps the
+// creation-ordered full listing.
+func (s *prSession) listPRPagesSince(ctx context.Context, repo, state string, since time.Time, process func([]model.PullRequest) error, stop func() bool) (bool, error) {
 	owner, name, _ := splitRepo(repo)
 	opts := &github.PullRequestListOptions{State: state, Sort: "created", Direction: "desc", ListOptions: github.ListOptions{Page: 1, PerPage: s.client.perPage}}
+	if !since.IsZero() {
+		opts.Sort = "updated"
+	}
 	for pages := 0; ; pages++ {
 		if pages >= maxPages {
 			s.discoveryGap("pagination-limit", "Repository PR pagination safety limit reached.", repo)
@@ -320,11 +336,21 @@ func (s *prSession) listPRPages(ctx context.Context, repo, state string, process
 			}
 			page = append(page, p)
 		}
-		sortPRPage(page)
+		if since.IsZero() {
+			sortPRPage(page)
+		} else {
+			sortPRPageByUpdate(page)
+		}
 		if err = process(page); err != nil {
 			return false, err
 		}
 		if resp == nil || resp.NextPage == 0 {
+			return true, nil
+		}
+		if !since.IsZero() && slices.ContainsFunc(raw, func(r *github.PullRequest) bool {
+			return r != nil && r.UpdatedAt != nil && r.UpdatedAt.Before(since)
+		}) {
+			s.discoveryBounded = true
 			return true, nil
 		}
 		if stop() {
@@ -333,6 +359,33 @@ func (s *prSession) listPRPages(ctx context.Context, repo, state string, process
 		}
 		opts.Page = resp.NextPage
 	}
+}
+
+// sortPRPageByUpdate keeps a bounded listing page in the provider's
+// updated-desc order, so max_prs keeps the most recently updated records and
+// the kept set does not depend on where page boundaries fall. Ties fall back to
+// creation time and then identity; a record without an update time sorts last.
+func sortPRPageByUpdate(page []model.PullRequest) {
+	newestFirst := func(a, b *time.Time) int {
+		switch {
+		case a == nil && b == nil:
+			return 0
+		case a == nil:
+			return 1
+		case b == nil:
+			return -1
+		}
+		return b.Compare(*a)
+	}
+	slices.SortStableFunc(page, func(a, b model.PullRequest) int {
+		if n := newestFirst(a.UpdatedAt, b.UpdatedAt); n != 0 {
+			return n
+		}
+		if n := newestFirst(a.CreatedAt, b.CreatedAt); n != 0 {
+			return n
+		}
+		return comparePR(a, b)
+	})
 }
 func (s *prSession) walkPRRepos(ctx context.Context, scope model.Scope, repos []string, org string, visit func(string) error, stop func() bool) error {
 	if scope == model.ScopeOrg {
