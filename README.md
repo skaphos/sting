@@ -650,7 +650,8 @@ explicitly with `--config path.yaml`. The current directory is never searched:
 `sting mcp` runs with a project checkout as its working directory, and a
 `config.yaml` committed to that project must not be able to redirect sting's
 token. A config file that exists but cannot be read or parsed is a hard error
-for every command that contacts GitHub or GitLab.
+for the query, activity and PR workflows and stops `sting mcp` from starting.
+`sting auth` and `sting init` still run without it.
 
 `base_url` and `gitlab_base_url` must use `https`; plain `http` is accepted
 only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`), for local testing.

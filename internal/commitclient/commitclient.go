@@ -40,6 +40,7 @@ func NewActivity(cfg config.Config, q model.ActivityQuery, opts ...Option) (Acti
 	if q.Provider != "" && q.Provider != model.ProviderGitHub {
 		return nil, fmt.Errorf("provider %q does not support repository activity (github only)", q.Provider)
 	}
+	cfg = normalizeBaseURLs(cfg)
 	token, r := resolveGitHubToken(cfg)
 	applyOptions(opts).emit(r)
 	client, err := ghclient.New(token, cfg.BaseURL, cfg.PerPage, ghclient.WithRequestBudget(q.MaxRequests))
@@ -60,6 +61,7 @@ func NewActivity(cfg config.Config, q model.ActivityQuery, opts ...Option) (Acti
 // to the transport would be silently ignored.
 func New(cfg config.Config, q model.Query, opts ...Option) (Client, error) {
 	o := applyOptions(opts)
+	cfg = normalizeBaseURLs(cfg)
 	provider := q.Provider
 	switch provider {
 	case model.ProviderGitHub:
@@ -120,6 +122,12 @@ func resolveToken(dedicated string, provider model.Provider, credProvider creden
 		r.source = sourceDedicated
 		return dedicated, r
 	}
+	if host == "" {
+		// The base URL names no host a stored credential could belong to; never
+		// substitute the public host's credential for it.
+		r.lookupReason = "no host could be derived from the base URL"
+		return "", r
+	}
 
 	store, err := openCredentialStore()
 	if err != nil {
@@ -155,11 +163,27 @@ func gitlabHost(cfg config.Config) string {
 	return credentialHost(cfg.GitLabBaseURL, "gitlab.com")
 }
 
+// normalizeBaseURLs trims the provider base URLs once, before any credential
+// lookup, so the host a stored credential is chosen for and the host the
+// provider client sends it to are derived from the same string. The clients
+// trim too; without this, a padded URL failed the credential-host parse, fell
+// back to the public host's credential, and was then sent to the configured
+// instance.
+func normalizeBaseURLs(cfg config.Config) config.Config {
+	cfg.BaseURL = strings.TrimSpace(cfg.BaseURL)
+	cfg.GitLabBaseURL = strings.TrimSpace(cfg.GitLabBaseURL)
+	return cfg
+}
+
 // credentialHost extracts a bare hostname from a base URL (for credential
 // storage keys). It is resilient to full API paths like
 // "https://ghe.example.com/api/v3" as well as schemeless inputs like
-// "ghe.example.com" or "ghe.example.com/api/v3".
+// "ghe.example.com" or "ghe.example.com/api/v3". An empty base URL selects
+// defaultHost; a non-empty one whose host cannot be derived returns "", which
+// resolveToken treats as "no stored credential" rather than falling back to
+// the public host's credential.
 func credentialHost(baseURL, defaultHost string) string {
+	baseURL = strings.TrimSpace(baseURL)
 	if baseURL == "" {
 		return defaultHost
 	}
@@ -170,10 +194,7 @@ func credentialHost(baseURL, defaultHost string) string {
 	}
 	u, err := url.Parse(baseURL)
 	if err != nil {
-		return defaultHost
+		return ""
 	}
-	if h := u.Hostname(); h != "" {
-		return h
-	}
-	return defaultHost
+	return u.Hostname()
 }
