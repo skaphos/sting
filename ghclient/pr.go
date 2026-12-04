@@ -17,6 +17,9 @@ import (
 )
 
 type prSession struct {
+	// inbox marks the PR inbox, which discovers every scope through search, so
+	// its recovery guidance cannot point at repository listing.
+	inbox        bool
 	publicOnly   bool
 	privateRepos map[string]bool
 	closedIssues map[string]bool
@@ -68,7 +71,25 @@ func (s *prSession) cost() model.PRCostReport {
 	return out
 }
 func (s *prSession) note(kind, reason, repo string, number int) {
-	s.disclosures = append(s.disclosures, model.PRDisclosure{Kind: kind, Reason: reason, NextAction: prNextAction(kind), Repo: repo, Number: number})
+	next := prNextAction(kind)
+	if s.inbox {
+		next = prInboxNextAction(kind)
+	}
+	s.disclosures = append(s.disclosures, model.PRDisclosure{Kind: kind, Reason: reason, NextAction: next, Repo: repo, Number: number})
+}
+
+// prInboxNextAction overrides the guidance that assumes repository listing or
+// a target change can help; the inbox searches in every scope.
+func prInboxNextAction(kind string) string {
+	switch kind {
+	case "search-capped":
+		return "Narrow the targets (repos or org) so each relationship search stays under 1,000 candidates."
+	case "search-incomplete":
+		return "Retry the query, or narrow the targets so each search returns fewer candidates."
+	case "reasons-incomplete":
+		return "Retry the query, raising max_requests if the request ceiling was reached; for an unreadable PR, check access to it and whether the review request is direct."
+	}
+	return prNextAction(kind)
 }
 
 // prNextAction keeps recovery guidance in the structured field rather than in
@@ -81,9 +102,10 @@ func prNextAction(kind string) string {
 	case "result-limit":
 		return "Raise max_prs or narrow the targets to collect the remaining PRs."
 	case "search-capped":
-		return "Use repos or org scope, or split the window into shorter ranges."
+		// Org scope discovers through search too; only repos scope lists.
+		return "Use repos scope, or split the window into shorter ranges."
 	case "search-incomplete":
-		return "Retry the query, or use repos/org listing for complete discovery."
+		return "Retry the query, or use repos scope, which lists repositories for complete discovery."
 	case "pagination-limit":
 		return "Narrow the targets; the provider offered more pages than sting follows."
 	case "repo-skipped":

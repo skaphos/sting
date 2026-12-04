@@ -661,9 +661,14 @@ Use `--no-draft` to exclude drafts. The MCP equivalent is `get_pr_inbox`.
 
 All three reasons are combined and labeled on one entry per PR. Team-only requests,
 fulfilled/removed requests without another current relationship, and completed PRs do
-not qualify. Search verifies relationships through repository PR pages, which share the
-request budget. Provider changes and interrupted verification are disclosed; an incomplete
-report may not contain every match. Neither workflow assigns, reviews, closes, or merges PRs.
+not qualify. Every scope runs three relationship searches (`author:`, `assignee:`, and a
+review-request search), narrowed with `repo:` or `org:` qualifiers; the search that matched
+a PR is the evidence for that reason, so no repository is enumerated. With the credential's
+own identity the review search matches direct requests only (`user-review-requested:@me`);
+with `--user`, each review-request hit is confirmed as direct with one PR read, which shares
+the request budget. A budget stop keeps unconfirmed hits and discloses them. Search index
+lag, provider changes, and unconfirmed reasons are disclosed; an incomplete report may not
+contain every match. Neither workflow assigns, reviews, closes, or merges PRs.
 
 For example, `sting prs --scope org --org acme --time-basis closed --window 2w -o json`
 asks what closed during the window; `sting inbox --scope repos --repos acme/api -o json`

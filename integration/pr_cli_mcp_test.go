@@ -45,6 +45,8 @@ func TestPRCLIAndMCP(t *testing.T) {
 		{"search inbox", "inbox", "search", "inbox", 500, false},
 		{"inbox reconciliation", "inbox", "search", "changed", 500, false},
 		{"interrupted inbox verification", "inbox", "search", "inbox", 1, false},
+		{"org review-only inbox", "inbox", "org", "review", 500, false},
+		{"repos review-only inbox", "inbox", "repos", "review", 500, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -118,6 +120,12 @@ func TestPRCLIAndMCP(t *testing.T) {
 			case tc.mode == "changed":
 				if count != 0 || !truncated {
 					t.Fatalf("stale assignment survived: %v", cli)
+				}
+			case tc.mode == "review":
+				// Three searches plus one PR read; no repository or org listing.
+				prs := cli["prs"].([]any)
+				if count != 1 || truncated || cliCalls != 4 || !reflect.DeepEqual(prs[0].(map[string]any)["reasons"], []any{"review-requested"}) {
+					t.Fatalf("review-only inbox: calls=%d %v", cliCalls, cli)
 				}
 			case tc.cap == 1:
 				if count < 1 || !truncated {
@@ -237,6 +245,11 @@ func prIntegrationProvider(t *testing.T, mode string, w http.ResponseWriter, r *
 	payload := func(n int) map[string]any {
 		return map[string]any{"number": n, "html_url": fmt.Sprintf("https://github.com/acme/api/pull/%d", n), "repository_url": "https://api.github.com/repos/acme/api", "title": "PR fixture", "state": "open", "draft": false, "user": map[string]any{"login": "octocat"}, "created_at": "2026-08-24T13:00:00Z", "updated_at": "2026-08-24T13:00:00Z", "assignees": []any{}, "requested_reviewers": []any{}, "requested_teams": []any{}, "labels": []any{}, "pull_request": map[string]any{}}
 	}
+	if mode == "review" && (path == "/orgs/acme/repos" || path == "/repos/acme/api/pulls") {
+		t.Errorf("inbox enumerated %s", path)
+		http.Error(w, "unexpected", 500)
+		return
+	}
 	if path == "/orgs/acme/repos" {
 		// Only the inbox still enumerates; PR activity discovers org PRs by search.
 		if mode != "inbox" {
@@ -265,7 +278,9 @@ func prIntegrationProvider(t *testing.T, mode string, w http.ResponseWriter, r *
 		}
 		return
 	}
-	if path != "/search/issues" && path != "/repos/acme/api/pulls" {
+	// The inbox reads a single PR to confirm a broad review-requested hit.
+	single := path == "/repos/acme/api/pulls/1"
+	if path != "/search/issues" && path != "/repos/acme/api/pulls" && !single {
 		t.Errorf("unexpected PR endpoint: %s", path)
 		http.Error(w, "unexpected", 404)
 		return
@@ -292,6 +307,16 @@ func prIntegrationProvider(t *testing.T, mode string, w http.ResponseWriter, r *
 		p["assignees"] = []any{map[string]any{"login": "octocat"}}
 		p["requested_reviewers"] = []any{map[string]any{"login": "octocat"}}
 		items = append(items, p)
+	case "review":
+		p := payload(1)
+		p["user"] = map[string]any{"login": "other"}
+		if single {
+			p["requested_reviewers"] = []any{map[string]any{"login": "octocat"}}
+		}
+		if path == "/search/issues" && !strings.Contains(r.URL.Query().Get("q"), "review-requested:") {
+			break
+		}
+		items = append(items, p)
 	case "changed":
 		p := payload(1)
 		p["user"] = map[string]any{"login": "other"}
@@ -299,6 +324,10 @@ func prIntegrationProvider(t *testing.T, mode string, w http.ResponseWriter, r *
 			p["assignees"] = []any{map[string]any{"login": "octocat"}}
 		}
 		items = append(items, p)
+	}
+	if single {
+		write(items[0])
+		return
 	}
 	if path == "/search/issues" {
 		total := len(items)
