@@ -92,7 +92,7 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	if perPage > 100 {
 		perPage = 100
 	}
-	httpClient := &http.Client{Timeout: httpTimeout}
+	httpClient := &http.Client{Timeout: httpTimeout, CheckRedirect: checkRedirect}
 	if c.budgetEnabled {
 		c.budget = apibudget.NewTransport(http.DefaultTransport, c.budgetCeiling)
 		httpClient.Transport = c.budget
@@ -102,6 +102,43 @@ func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	c.token = token
 	c.perPage = perPage
 	return c, nil
+}
+
+// checkRedirect applies the base-URL rule to every redirect hop. net/http
+// forwards the Authorization header to a redirect on the same hostname whatever
+// its scheme, so without this an https base URL redirecting to http on the same
+// host would send the token in cleartext. A hop must pass baseurl.Check and may
+// not leave https once the request started on it. The standard ten-redirect cap
+// is kept. Errors never echo the redirect URL, which may carry userinfo.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return fmt.Errorf("refusing redirect from https to %s", req.URL.Scheme)
+	}
+	if err := baseurl.Check("redirect target", req.URL.String()); err != nil {
+		return fmt.Errorf("refusing redirect: %w", err)
+	}
+	return nil
+}
+
+// stripURLErrorUserinfo removes userinfo from the URL a *url.Error carries.
+// net/http masks only the password of a request URL, and when CheckRedirect
+// refuses a hop it reports the raw Location header instead, so a refused
+// redirect would otherwise echo whatever credentials the server put there.
+func stripURLErrorUserinfo(err error) error {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
+	}
+	if u, perr := url.Parse(ue.URL); perr == nil {
+		u.User = nil
+		ue.URL = u.String()
+	} else {
+		ue.URL = "(unparseable URL)"
+	}
+	return err
 }
 
 // Cost reports requests consumed when the client was constructed with
@@ -356,7 +393,7 @@ func (c *Client) get(ctx context.Context, op, endpoint string, values url.Values
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", op, err)
+		return "", fmt.Errorf("%s: %w", op, stripURLErrorUserinfo(err))
 	}
 	defer func() {
 		_ = resp.Body.Close()

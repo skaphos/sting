@@ -148,7 +148,11 @@ type Client struct {
 func New(token, baseURL string, perPage int, opts ...Option) (*Client, error) {
 	// Checked here as well as in config.Validate because this package is public
 	// and not every caller validates a Config first: the token must never be
-	// attached to a cleartext request to a remote host.
+	// attached to a cleartext request to a remote host. Trim first so the value
+	// checked is the value go-github parses: an untrimmed leading space would
+	// pass the check and then fail go-github's parse with an error that quotes
+	// the raw URL, userinfo password included.
+	baseURL = strings.TrimSpace(baseURL)
 	if err := baseurl.Check("base_url", baseURL); err != nil {
 		return nil, fmt.Errorf("configure GitHub client: %w", err)
 	}
