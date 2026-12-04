@@ -35,8 +35,10 @@ func (cfg Config) ResolvePRs(req PRRequest, now time.Time) (model.PRQuery, error
 	if err != nil {
 		return model.PRQuery{}, err
 	}
-	if base.Scope == model.ScopeSearch && req.Author == "" {
-		return model.PRQuery{}, fmt.Errorf("PR search requires an author")
+	// An org or explicit repos bound an author-less search; without either it
+	// would sweep every public PR on the provider.
+	if base.Scope == model.ScopeSearch && req.Author == "" && base.Org == "" && len(base.Repos) == 0 {
+		return model.PRQuery{}, fmt.Errorf("PR search requires an author, an org, or repos")
 	}
 	if req.Role != "" && req.Role != "author" {
 		return model.PRQuery{}, fmt.Errorf("PR activity supports only role=author")
