@@ -390,3 +390,279 @@ func TestRealClock(t *testing.T) {
 		t.Errorf("Sleep(canceled) = %v", err)
 	}
 }
+
+// gate holds each request until the test answers it, so a test controls the
+// order in which concurrent responses are observed. A request for a path
+// with no answer channel fails, which is how a test notices a request that
+// should never have been sent.
+type gate struct {
+	mu      sync.Mutex
+	sent    []string
+	arrived chan string
+	answers map[string]chan *http.Response
+}
+
+func newGate(paths ...string) *gate {
+	g := &gate{arrived: make(chan string, 16), answers: map[string]chan *http.Response{}}
+	for _, p := range paths {
+		g.answers[p] = make(chan *http.Response, 1)
+	}
+	return g
+}
+
+func (g *gate) RoundTrip(req *http.Request) (*http.Response, error) {
+	g.mu.Lock()
+	g.sent = append(g.sent, req.URL.Path)
+	ch, ok := g.answers[req.URL.Path]
+	g.mu.Unlock()
+	if !ok {
+		return nil, errors.New("unexpected request to " + req.URL.Path)
+	}
+	g.arrived <- req.URL.Path
+	return <-ch, nil
+}
+
+func (g *gate) answer(path string, resp *http.Response) { g.answers[path] <- resp }
+
+func (g *gate) count() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.sent)
+}
+
+// launch sends a request on its own goroutine and waits until it reaches the
+// gate. The returned channel yields its error once the governor has observed
+// its response.
+func launch(t *testing.T, rt http.RoundTripper, g *gate, path string) <-chan error {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, "https://api.example.test"+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		resp, err := rt.RoundTrip(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		done <- err
+	}()
+	if got := <-g.arrived; got != path {
+		t.Fatalf("arrived %q, want %q", got, path)
+	}
+	return done
+}
+
+func coreHeaders(remaining int, reset time.Time) map[string]string {
+	return map[string]string{
+		"X-RateLimit-Resource": "core", "X-RateLimit-Remaining": strconv.Itoa(remaining),
+		"X-RateLimit-Limit": "5000", "X-RateLimit-Reset": unix(reset),
+	}
+}
+
+func TestLateResponseCannotReopenWindow(t *testing.T) {
+	reset := epoch.Add(time.Hour)
+	g := newGate("/repos/acme/prime", "/repos/acme/a", "/repos/acme/b")
+	rt := NewRegistry(newFakeClock()).Governor("k").Transport(g, 0)
+	g.answer("/repos/acme/prime", respond(http.StatusOK, coreHeaders(2, reset)))
+	if _, err := get(t, rt, context.Background(), "/repos/acme/prime"); err != nil {
+		t.Fatal(err)
+	}
+	<-g.arrived
+
+	a := launch(t, rt, g, "/repos/acme/a")
+	b := launch(t, rt, g, "/repos/acme/b")
+	// b was counted after a, so it reports less; its answer overtakes a's.
+	g.answer("/repos/acme/b", respond(http.StatusOK, coreHeaders(0, reset)))
+	if err := <-b; err != nil {
+		t.Fatal(err)
+	}
+	g.answer("/repos/acme/a", respond(http.StatusOK, coreHeaders(1, reset)))
+	if err := <-a; err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := get(t, rt, context.Background(), "/repos/acme/c")
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("resp=%v err=%v, want a refusal: the late answer must not reopen the window", resp, err)
+	}
+	if g.count() != 3 {
+		t.Errorf("requests = %d, want 3", g.count())
+	}
+}
+
+func TestObservationKeepsInFlightReservations(t *testing.T) {
+	clock := newFakeClock()
+	reset := epoch.Add(time.Hour)
+	g := newGate("/repos/acme/prime", "/repos/acme/a", "/repos/acme/b")
+	rt := NewRegistry(clock).Governor("k").Transport(g, 0)
+	g.answer("/repos/acme/prime", respond(http.StatusOK, coreHeaders(2, reset)))
+	if _, err := get(t, rt, context.Background(), "/repos/acme/prime"); err != nil {
+		t.Fatal(err)
+	}
+	<-g.arrived
+
+	a := launch(t, rt, g, "/repos/acme/a")
+	b := launch(t, rt, g, "/repos/acme/b")
+	// a is answered before GitHub has counted b: one left, but b holds it.
+	g.answer("/repos/acme/a", respond(http.StatusOK, coreHeaders(1, reset)))
+	if err := <-a; err != nil {
+		t.Fatal(err)
+	}
+	clock.onSleep = func() {
+		clock.onSleep = nil
+		g.answer("/repos/acme/b", respond(http.StatusOK, coreHeaders(0, reset)))
+		if err := <-b; err != nil {
+			t.Error(err)
+		}
+	}
+	resp, err := get(t, rt, context.Background(), "/repos/acme/c")
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("resp=%v err=%v, want a refusal once b spends the last unit", resp, err)
+	}
+	if got := clock.slept(); len(got) != 1 || got[0] != minBackoff {
+		t.Errorf("sleeps = %v, want one brief wait for b's answer", got)
+	}
+	if g.count() != 3 {
+		t.Errorf("requests = %d, want 3: c must not be sent past the limit", g.count())
+	}
+}
+
+func TestInFlightHoldIsBounded(t *testing.T) {
+	clock := newFakeClock()
+	reset := epoch.Add(time.Hour)
+	g := newGate("/repos/acme/prime", "/repos/acme/a", "/repos/acme/c")
+	rt := NewRegistry(clock).Governor("k").Transport(g, 0)
+	g.answer("/repos/acme/prime", respond(http.StatusOK, coreHeaders(1, reset)))
+	if _, err := get(t, rt, context.Background(), "/repos/acme/prime"); err != nil {
+		t.Fatal(err)
+	}
+	<-g.arrived
+
+	a := launch(t, rt, g, "/repos/acme/a")
+	// a never answers while c waits: c is sent after the bounded rounds and
+	// GitHub decides, rather than being refused on a guess.
+	g.answer("/repos/acme/c", respond(http.StatusOK, coreHeaders(0, reset)))
+	resp, err := get(t, rt, context.Background(), "/repos/acme/c")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("resp=%v err=%v, want c sent after waiting", resp, err)
+	}
+	if got := clock.slept(); len(got) != maxWaitRounds {
+		t.Errorf("sleeps = %v, want %d brief waits", got, maxWaitRounds)
+	}
+	g.answer("/repos/acme/a", respond(http.StatusOK, coreHeaders(0, reset)))
+	if err := <-a; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOlderWindowIgnored(t *testing.T) {
+	clock := newFakeClock()
+	g := newGate("/repos/acme/a", "/repos/acme/b", "/repos/acme/c")
+	rt := NewRegistry(clock).Governor("k").Transport(g, 0)
+	a := launch(t, rt, g, "/repos/acme/a")
+	b := launch(t, rt, g, "/repos/acme/b")
+	// The window rolled over between a and b; a's answer, from the old
+	// window, arrives last.
+	g.answer("/repos/acme/b", respond(http.StatusOK, coreHeaders(4999, epoch.Add(time.Hour))))
+	if err := <-b; err != nil {
+		t.Fatal(err)
+	}
+	g.answer("/repos/acme/a", respond(http.StatusOK, coreHeaders(0, epoch.Add(-time.Second))))
+	if err := <-a; err != nil {
+		t.Fatal(err)
+	}
+	g.answer("/repos/acme/c", respond(http.StatusOK, coreHeaders(4998, epoch.Add(time.Hour))))
+	if resp, err := get(t, rt, context.Background(), "/repos/acme/c"); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+	if got := clock.slept(); len(got) != 0 {
+		t.Errorf("sleeps = %v, want none: the old window's answer is stale", got)
+	}
+}
+
+func TestBudgetRefusalReleasesReservation(t *testing.T) {
+	reset := epoch.Add(time.Hour)
+	s := &stub{reply: func(int, *http.Request) *http.Response {
+		return respond(http.StatusOK, coreHeaders(1, reset))
+	}}
+	gov := NewRegistry(newFakeClock()).Governor("k")
+	first := gov.Transport(apibudget.NewTransport(s, 1), 0)
+	second := gov.Transport(apibudget.NewTransport(s, 10), 0)
+	if _, err := get(t, first, context.Background(), "/repos/acme/a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := get(t, first, context.Background(), "/repos/acme/b"); !errors.Is(err, apibudget.ErrBudgetExceeded) {
+		t.Fatalf("err = %v, want the first client's budget to refuse", err)
+	}
+	// The refused request never reached GitHub, so the last unit is still
+	// there for a client with its own budget.
+	resp, err := get(t, second, context.Background(), "/repos/acme/c")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("resp=%v err=%v, want the second client's request sent", resp, err)
+	}
+	if s.count() != 2 {
+		t.Errorf("requests = %d, want 2", s.count())
+	}
+}
+
+func TestCanceledBeforeSendReleasesReservation(t *testing.T) {
+	s := &stub{reply: func(int, *http.Request) *http.Response {
+		return respond(http.StatusOK, coreHeaders(1, epoch.Add(time.Hour)))
+	}}
+	rt := NewRegistry(newFakeClock()).Governor("k").Transport(s, 0)
+	if _, err := get(t, rt, context.Background(), "/repos/acme/a"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := get(t, rt, ctx, "/repos/acme/b"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if resp, err := get(t, rt, context.Background(), "/repos/acme/c"); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("resp=%v err=%v, want the unit the canceled request held", resp, err)
+	}
+	if s.count() != 2 {
+		t.Errorf("requests = %d, want 2: the canceled request is not sent", s.count())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestUncertainFailureStaysCharged(t *testing.T) {
+	reset := epoch.Add(time.Hour)
+	cases := map[string]func() (*http.Response, error){
+		"network error":   func() (*http.Response, error) { return nil, errors.New("connection reset") },
+		"no rate headers": func() (*http.Response, error) { return respond(http.StatusOK, nil), nil },
+	}
+	for name, second := range cases {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			sent := 0
+			rt := NewRegistry(newFakeClock()).Governor("k").Transport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+				mu.Lock()
+				sent++
+				n := sent
+				mu.Unlock()
+				if n == 2 {
+					return second()
+				}
+				return respond(http.StatusOK, coreHeaders(1, reset)), nil
+			}), 0)
+			if _, err := get(t, rt, context.Background(), "/repos/acme/a"); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = get(t, rt, context.Background(), "/repos/acme/b")
+			// b may have reached GitHub and spent the last unit: c is held.
+			resp, err := get(t, rt, context.Background(), "/repos/acme/c")
+			if err != nil || resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("resp=%v err=%v, want a refusal", resp, err)
+			}
+			if sent != 2 {
+				t.Errorf("requests = %d, want 2", sent)
+			}
+		})
+	}
+}

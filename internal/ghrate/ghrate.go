@@ -19,6 +19,7 @@ package ghrate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -27,6 +28,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/skaphos/sting/internal/apibudget"
 )
 
 // MaxWait is the longest the governor sleeps for a rate limit before giving up
@@ -127,11 +130,49 @@ type Governor struct {
 	pausedUntil time.Time
 }
 
+// resourceState is what the governor knows of one resource's quota.
+//
+// remaining is the lowest X-RateLimit-Remaining seen for the current window,
+// which is identified by the raw X-RateLimit-Reset value. Within one window
+// GitHub's count only falls, so the lowest value is the newest one: a response
+// that was overtaken in flight and arrives late cannot reopen quota a newer
+// response has already reported spent. A response for an older window is
+// ignored outright.
+//
+// pending counts requests sent (or about to be) whose responses have not been
+// observed yet. They will be charged, but may not be counted in remaining, so
+// the quota a new request may take is remaining - pending. That errs low while
+// responses are outstanding and corrects itself as each one is observed.
 type resourceState struct {
 	limit     int
 	remaining int
+	window    int64
 	reset     time.Time
+	pending   int
 }
+
+// reservation is one request's claim on a resource's quota, taken just before
+// it is sent and released exactly once: when its response is observed, or
+// when it fails without one.
+type reservation struct {
+	resource string
+	window   int64
+}
+
+// outcome says how a reservation ended when no response headers settle it.
+type outcome int
+
+const (
+	// refunded: the request certainly never reached GitHub (the budget
+	// refused it, its body could not be built, or its context had ended), so
+	// it was not charged.
+	refunded outcome = iota
+	// charged: the request may have reached GitHub (a network error, an
+	// attempt timeout, or a response without rate headers), so it is counted
+	// as spent. If it was not, the estimate stays one low until the window
+	// resets, which can only hold requests back, never let extra ones through.
+	charged
+)
 
 // hold describes why a request must wait before it may be sent.
 type hold struct {
@@ -143,10 +184,10 @@ type hold struct {
 }
 
 // reserve reports how long a request against resource must wait. When it may
-// go now, it optimistically takes one unit of the known remaining quota, so a
-// burst of concurrent requests stops at the limit instead of all being sent
-// and all failing; the next response's headers overwrite the estimate.
-func (g *Governor) reserve(resource string) hold {
+// go now, it takes a reservation on the known remaining quota, so a burst of
+// concurrent requests stops at the limit instead of all being sent and all
+// failing.
+func (g *Governor) reserve(resource string) (hold, reservation, bool) {
 	now := g.clock.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -154,25 +195,81 @@ func (g *Governor) reserve(resource string) hold {
 	if g.pausedUntil.After(now) {
 		h.wait, h.secondary = g.pausedUntil.Sub(now), true
 	}
-	st, ok := g.resources[resource]
-	if ok && st.remaining <= 0 && st.reset.After(now) {
-		if d := st.reset.Sub(now); d > h.wait {
-			h.wait, h.secondary = d, false
+	st := g.resources[resource]
+	if st.reset.After(now) {
+		switch {
+		case st.remaining <= 0:
+			if d := st.reset.Sub(now); d > h.wait {
+				h.wait, h.secondary = d, false
+			}
+			h.limit, h.reset = st.limit, st.reset
+		case st.remaining <= st.pending:
+			// The quota left is spoken for by requests still in flight. Their
+			// answers settle whether any is really left, so wait briefly for
+			// them rather than sending a request that may be rejected, or
+			// refusing one that may yet succeed.
+			if d := min(minBackoff, st.reset.Sub(now)); d > h.wait {
+				h.wait, h.secondary = d, false
+			}
 		}
-		h.limit, h.reset = st.limit, st.reset
 	}
-	if h.wait <= 0 && ok && st.remaining > 0 {
-		st.remaining--
-		g.resources[resource] = st
+	if h.wait > 0 {
+		return h, reservation{}, false
 	}
-	return h
+	return h, g.takeLocked(resource), true
 }
 
-// observe records the rate headers of a response. It returns the resource the
-// response was charged to, which GitHub names in X-RateLimit-Resource; the
-// path-based guess is only a fallback for servers that omit the header.
-func (g *Governor) observe(guess string, h http.Header) string {
-	resource := guess
+// take reserves quota for a request that is sent regardless of the hold.
+func (g *Governor) take(resource string) reservation {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.takeLocked(resource)
+}
+
+func (g *Governor) takeLocked(resource string) reservation {
+	st := g.resources[resource]
+	st.pending++
+	g.resources[resource] = st
+	return reservation{resource: resource, window: st.window}
+}
+
+// releaseLocked ends res without response headers to settle it.
+func (g *Governor) releaseLocked(res reservation, how outcome) {
+	st, ok := g.resources[res.resource]
+	if !ok {
+		return
+	}
+	if st.pending > 0 {
+		st.pending--
+	}
+	if how == charged && st.window != 0 && st.window == res.window && st.remaining > 0 {
+		st.remaining--
+	}
+	g.resources[res.resource] = st
+}
+
+// release ends a reservation whose request failed before any response.
+func (g *Governor) release(res reservation, how outcome) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.releaseLocked(res, how)
+}
+
+// failed classifies an attempt error: a budget refusal is certain never to
+// have been sent; anything else may have reached GitHub.
+func failed(err error) outcome {
+	if errors.Is(err, apibudget.ErrBudgetExceeded) {
+		return refunded
+	}
+	return charged
+}
+
+// observe records the rate headers of res's response and releases res. It
+// returns the resource the response was charged to, which GitHub names in
+// X-RateLimit-Resource; the path-based guess is only a fallback for servers
+// that omit the header.
+func (g *Governor) observe(res reservation, h http.Header) string {
+	resource := res.resource
 	if named := strings.ToLower(strings.TrimSpace(h.Get("X-RateLimit-Resource"))); named != "" {
 		resource = named
 	}
@@ -188,15 +285,36 @@ func (g *Governor) observe(guess string, h http.Header) string {
 	reset, haveReset := intHeader(h, "X-RateLimit-Reset")
 	if !haveRemaining || !haveReset {
 		// A partial observation (a proxy that strips some headers) must not
-		// erase what an earlier full one reported.
+		// erase what an earlier full one reported, but the request was
+		// still charged.
+		g.releaseLocked(res, charged)
 		return resource
 	}
-	st := resourceState{remaining: remaining, reset: time.Unix(int64(reset), 0).Add(resetBuffer)}
-	if limit, ok := intHeader(h, "X-RateLimit-Limit"); ok {
-		st.limit = limit
+	g.releaseLocked(res, refunded) // the headers below account for it
+	limit, haveLimit := intHeader(h, "X-RateLimit-Limit")
+	window := int64(reset)
+	effective := time.Unix(window, 0).Add(resetBuffer)
+	if remaining <= 0 && !effective.After(now) {
+		effective = now.Add(minBackoff)
 	}
-	if remaining <= 0 && !st.reset.After(now) {
-		st.reset = now.Add(minBackoff)
+	st := g.resources[resource]
+	switch {
+	case window < st.window:
+		// An older window, answered after a newer one: stale.
+		return resource
+	case window == st.window:
+		st.remaining = min(st.remaining, remaining)
+		if effective.After(st.reset) {
+			st.reset = effective
+		}
+		if haveLimit {
+			st.limit = limit
+		}
+	default:
+		st.window, st.remaining, st.reset, st.limit = window, remaining, effective, 0
+		if haveLimit {
+			st.limit = limit
+		}
 	}
 	g.resources[resource] = st
 	return resource
@@ -227,18 +345,25 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return t.attempt(req, req.Body)
 	}
 	for retry := 0; ; retry++ {
-		if resp, err := t.awaitTurn(req, resource); resp != nil || err != nil {
+		res, resp, err := t.awaitTurn(req, resource)
+		if resp != nil || err != nil {
 			return resp, err
+		}
+		if err := req.Context().Err(); err != nil {
+			t.gov.release(res, refunded)
+			return nil, err
 		}
 		body, err := attemptBody(req, retry)
 		if err != nil {
+			t.gov.release(res, refunded)
 			return nil, err
 		}
-		resp, err := t.attempt(req, body)
+		resp, err = t.attempt(req, body)
 		if err != nil {
+			t.gov.release(res, failed(err))
 			return nil, err
 		}
-		resource = t.gov.observe(resource, resp.Header)
+		resource = t.gov.observe(res, resp.Header)
 		if !rateLimited(resp) || retry >= MaxRetries || !replayable(req) {
 			return resp, nil
 		}
@@ -262,21 +387,22 @@ const maxWaitRounds = MaxRetries + 1
 
 // awaitTurn blocks until req may be sent. It returns a refusal response when
 // the hold is longer than MaxWait, and the context error when the caller gives
-// up while waiting; both nil means send now.
-func (t *transport) awaitTurn(req *http.Request, resource string) (*http.Response, error) {
+// up while waiting; both nil means send now, under the returned reservation,
+// which the caller must release or settle with observe.
+func (t *transport) awaitTurn(req *http.Request, resource string) (reservation, *http.Response, error) {
 	for range maxWaitRounds {
-		h := t.gov.reserve(resource)
-		if h.wait <= 0 {
-			return nil, nil
+		h, res, ok := t.gov.reserve(resource)
+		if ok {
+			return res, nil, nil
 		}
 		if h.wait > MaxWait {
-			return refusal(req, h), nil
+			return reservation{}, refusal(req, h), nil
 		}
 		if err := t.gov.clock.Sleep(req.Context(), h.wait); err != nil {
-			return nil, err
+			return reservation{}, nil, err
 		}
 	}
-	return nil, nil
+	return t.gov.take(resource), nil, nil
 }
 
 // peek reports the current hold for resource without reserving quota.
