@@ -98,6 +98,28 @@ func TestMarkdownBudgetStopDoesNotClaimVerifiedEmpty(t *testing.T) {
 	}
 }
 
+// TestMarkdownDormantReposIsNotAStop verifies that an org scan which completed
+// and found nothing, having left dormant repositories unscanned, is rendered as
+// a completed empty result with the bound stated, not as a query cut short.
+func TestMarkdownDormantReposIsNotAStop(t *testing.T) {
+	r := model.Result{
+		Author: "x", Scope: model.ScopeOrg, Count: 0,
+		Disclosures: []model.Disclosure{{
+			Kind: model.DisclosureDormantReposSkipped, Reason: "4 repositories were not scanned", NextAction: "use repos scope",
+		}},
+	}
+
+	md := Markdown(r)
+	if strings.Contains(md, "No commits were collected") {
+		t.Fatalf("completed org scan rendered as an early stop:\n%s", md)
+	}
+	for _, want := range []string{"No commits found", model.DisclosureDormantReposSkipped, "4 repositories were not scanned"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("Markdown missing %q:\n%s", want, md)
+		}
+	}
+}
+
 func TestMarkdownSkipped(t *testing.T) {
 	r := model.Result{
 		Author: "x", Scope: model.ScopeOrg, Count: 0,
