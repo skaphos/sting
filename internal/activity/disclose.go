@@ -225,7 +225,7 @@ func CommitDetailPartial(complete, total int) model.Disclosure {
 			"(diffs there are still subject to the patch size limit). Later commits may carry complete, "+
 			"partial or no detail; treat missing detail on them as unknown, not as an empty change.",
 			complete, total, complete),
-		NextAction: "Raise --max-requests, or lower --max-commits or narrow the window so detail fits the ceiling.",
+		NextAction: "Raise max_requests (--max-requests on the CLI), or lower max_commits (--max-commits) or narrow the window so detail fits the ceiling.",
 	}
 }
 
