@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -94,6 +95,11 @@ func TestRedirectDoesNotForwardToken(t *testing.T) {
 // its error, so without locationGuard a malformed Location carrying userinfo
 // would surface its password through go-github's error.
 func TestMalformedLocationError(t *testing.T) {
+	// go-github's RedirectionError prints a nil Location here, and fmt recovers
+	// the fault.
+	if runtime.GOOS == "windows" {
+		t.Skip("recovering a nil fault can crash the Go runtime on Windows: golang/go#81238")
+	}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Location", "https://user:hunter2@[bad")
 		w.WriteHeader(http.StatusFound)
