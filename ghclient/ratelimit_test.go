@@ -152,10 +152,10 @@ func TestRateLimitReasonText(t *testing.T) {
 		t.Errorf("untyped primary = %q", got)
 	}
 
-	if got := apiError("search", &github.AbuseRateLimitError{RetryAfter: &ninety}).Error(); !strings.Contains(got, "retry after 1m30s") {
+	if got := apiError("search", &github.AbuseRateLimitError{Response: limitResponse(), RetryAfter: &ninety}).Error(); !strings.Contains(got, "retry after 1m30s") {
 		t.Errorf("apiError(secondary) = %q, want the wait", got)
 	}
-	if got := apiError("search", &github.RateLimitError{Rate: github.Rate{Reset: github.Timestamp{Time: reset}, Resource: "search"}}).Error(); !strings.Contains(got, "github search rate limit exceeded (resets 2026-06-01T13:00:00Z)") {
+	if got := apiError("search", &github.RateLimitError{Response: limitResponse(), Rate: github.Rate{Reset: github.Timestamp{Time: reset}, Resource: "search"}}).Error(); !strings.Contains(got, "github search rate limit exceeded (resets 2026-06-01T13:00:00Z)") {
 		t.Errorf("apiError(primary) = %q", got)
 	}
 }

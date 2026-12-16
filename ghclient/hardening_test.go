@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -15,15 +16,26 @@ import (
 	"github.com/skaphos/sting/model"
 )
 
+// limitResponse is the response go-github attaches to every rate-limit error it
+// returns, request included. Their Error methods dereference that request:
+// without one, fmt recovers a nil fault, which crashes the test binary on some
+// Windows hosts (golang/go#81238).
+func limitResponse() *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusForbidden,
+		Request:    &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/fixture"}},
+	}
+}
+
 func TestAPIErrorClassification(t *testing.T) {
 	reset := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
-	rl := &github.RateLimitError{Rate: github.Rate{Reset: github.Timestamp{Time: reset}}, Message: "limit"}
+	rl := &github.RateLimitError{Rate: github.Rate{Reset: github.Timestamp{Time: reset}}, Response: limitResponse(), Message: "limit"}
 	if got := apiError("op", rl); !strings.Contains(got.Error(), "rate limit exceeded") ||
 		!strings.Contains(got.Error(), "2026-05-30") {
 		t.Errorf("rate-limit error = %q", got)
 	}
 
-	ab := &github.AbuseRateLimitError{Message: "slow down"}
+	ab := &github.AbuseRateLimitError{Response: limitResponse(), Message: "slow down"}
 	if got := apiError("op", ab); !strings.Contains(got.Error(), "secondary rate limit") {
 		t.Errorf("abuse error = %q", got)
 	}
@@ -57,9 +69,9 @@ func TestSkipRepoReason(t *testing.T) {
 		{"server 500 fatal", status(http.StatusInternalServerError), "", false},
 		{"bad request 400 fatal", status(http.StatusBadRequest), "", false},
 		{"rate limit fatal", apiError("op", &github.RateLimitError{
-			Rate: github.Rate{Reset: github.Timestamp{Time: time.Unix(0, 0)}}, Message: "limit",
+			Rate: github.Rate{Reset: github.Timestamp{Time: time.Unix(0, 0)}}, Response: limitResponse(), Message: "limit",
 		}), "", false},
-		{"secondary rate limit fatal", apiError("op", &github.AbuseRateLimitError{Message: "slow down"}), "", false},
+		{"secondary rate limit fatal", apiError("op", &github.AbuseRateLimitError{Response: limitResponse(), Message: "slow down"}), "", false},
 		{"non-github error fatal", errors.New("dial tcp: connection refused"), "", false},
 	}
 	for _, tc := range cases {
