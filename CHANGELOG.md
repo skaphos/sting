@@ -4,6 +4,38 @@ All notable changes to sting are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims
 to adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0](https://github.com/skaphos/sting/compare/v1.3.0...v1.4.0) (2026-12-16)
+
+
+### Features
+
+* **credentials:** remove the ambient GitHub token opt-in ([#172](https://github.com/skaphos/sting/issues/172)) ([7a3b082](https://github.com/skaphos/sting/commit/7a3b0823676f3d4626c85e6a1f73011125d251b9))
+
+
+### Bug Fixes
+
+* **apibudget,ghclient:** track quota per resource and skip search truncation probe ([#180](https://github.com/skaphos/sting/issues/180)) ([88b44de](https://github.com/skaphos/sting/commit/88b44dea49e9fe6da72fc1e51a485b0111612c13))
+* **auth:** drop unused gist and read:org OAuth scopes and document repo write access ([#177](https://github.com/skaphos/sting/issues/177)) ([19e78cd](https://github.com/skaphos/sting/commit/19e78cd3049fb10ad561b16675081faedc53fd46))
+* **config:** reject dot path segments and unsafe characters in repo, org and GitLab paths ([#178](https://github.com/skaphos/sting/issues/178)) ([f8fefd0](https://github.com/skaphos/sting/commit/f8fefd0dcc9f474e9993fc8d54246ff1c719c676))
+* **config:** stop sending tokens to hosts sting did not choose ([#185](https://github.com/skaphos/sting/issues/185)) ([fbee6ee](https://github.com/skaphos/sting/commit/fbee6ee1ca7e46a32174d036aa0aa8f65756ab66))
+* **config:** treat a date-only until as covering the whole UTC day ([#176](https://github.com/skaphos/sting/issues/176)) ([4d1fa3f](https://github.com/skaphos/sting/commit/4d1fa3ff3b3256f8fc781482900b7d56d7168412))
+* **credentials:** keep one credential per host and require consent for plaintext ([#186](https://github.com/skaphos/sting/issues/186)) ([410200b](https://github.com/skaphos/sting/commit/410200b42591c7935a9b35cfd751aecc1e364786))
+* **deps:** bump Go to 1.27.5 and update dependencies for the December 2026 security release ([#193](https://github.com/skaphos/sting/issues/193)) ([07af142](https://github.com/skaphos/sting/commit/07af142768dca820d3caf433a8430830658f9482))
+* **deps:** update all dependencies and keep partial results with MCP go-sdk 1.9 ([#194](https://github.com/skaphos/sting/issues/194)) ([f8437c0](https://github.com/skaphos/sting/commit/f8437c0a7b0fb96c03e1c42e8fcc727f84a65d9e))
+* **ghclient:** enrich commit detail within the request budget deterministically ([#184](https://github.com/skaphos/sting/issues/184)) ([ca75e90](https://github.com/skaphos/sting/commit/ca75e905bcc2fa0e52371f7017e51b9cdba75658))
+* **ghclient:** scan org repos most-recently-pushed first and stop at stale ones ([#174](https://github.com/skaphos/sting/issues/174)) ([e049023](https://github.com/skaphos/sting/commit/e04902351c4c2f947464ebdeefa3bdf2c74bf8cd))
+* **ghclient:** wait out short GitHub rate limits with a shared governor ([#189](https://github.com/skaphos/sting/issues/189)) ([8f33c44](https://github.com/skaphos/sting/commit/8f33c44902c1c42060d705799c4e44b5e9212b23))
+* **mcpserver:** soft per-call deadline with partial results, and provider body cap ([#188](https://github.com/skaphos/sting/issues/188)) ([7fd2eb5](https://github.com/skaphos/sting/commit/7fd2eb5016ba28bfa660de3caf1a3b0af1da955c))
+* **mcp:** steer callers to cheap scopes and make budget-stop advice actionable ([#179](https://github.com/skaphos/sting/issues/179)) ([afca487](https://github.com/skaphos/sting/commit/afca487b6a341de83b6151d891d4193c0c550cfd))
+
+
+### Performance Improvements
+
+* **ghclient:** admit inbox PRs from the relationship search that matched ([#187](https://github.com/skaphos/sting/issues/187)) ([14705e2](https://github.com/skaphos/sting/commit/14705e2424bb16e58ceadd02ad9cbc193307d043))
+* **ghclient:** bound PR activity discovery by the window start ([#181](https://github.com/skaphos/sting/issues/181)) ([d20aad6](https://github.com/skaphos/sting/commit/d20aad6dfe464ea3d3f043afedbdb13a9d87034f))
+* **ghclient:** discover org-scope PR activity through org-qualified search ([#183](https://github.com/skaphos/sting/issues/183)) ([63b4e52](https://github.com/skaphos/sting/commit/63b4e52c7a6d1b98e26f93d8377fc18b5eeddcc1))
+* **ghclient:** skip PR lifecycle history when record fields decide the window ([#182](https://github.com/skaphos/sting/issues/182)) ([d521fd6](https://github.com/skaphos/sting/commit/d521fd637085247f7d6aa42769993e4c1af22613))
+
 ## [1.3.0](https://github.com/skaphos/sting/compare/v1.2.1...v1.3.0) (2026-10-12)
 
 
