@@ -63,5 +63,5 @@ func (h *handler) getPRs(ctx context.Context, call *mcp.CallToolRequest, in GetP
 	if out.SchemaVersion == "" {
 		return nil, out, err
 	}
-	return &mcp.CallToolResult{IsError: err != nil, Content: []mcp.Content{&mcp.TextContent{Text: render.PRsMarkdown(out)}}}, out, nil
+	return toolResult(render.PRsMarkdown(out), out, err != nil), out, nil
 }

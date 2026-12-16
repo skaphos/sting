@@ -56,7 +56,7 @@ var collectActivity = func(ctx context.Context, cfg config.Config, q model.Activ
 //
 // Errors that prevent producing a schema-shaped ActivityResult return a Go error.
 // Errors that return a non-zero ActivityResult are surfaced via IsError with a
-// nil Go error so the SDK transmits both text and structured evidence.
+// nil Go error, with toolResult attaching both text and structured evidence.
 //
 // A budget or quota stop is deliberately NOT an error — CollectActivity returns
 // a populated result plus a disclosure, and surfacing that as a failure would
@@ -124,9 +124,5 @@ func (h *handler) getRepoActivity(ctx context.Context, call *mcp.CallToolRequest
 		return nil, model.ActivityResult{}, cerr
 	}
 
-	md := render.ActivityMarkdown(result)
-	return &mcp.CallToolResult{
-		IsError: cerr != nil,
-		Content: []mcp.Content{&mcp.TextContent{Text: md}},
-	}, result, nil
+	return toolResult(render.ActivityMarkdown(result), result, cerr != nil), result, nil
 }

@@ -300,22 +300,36 @@ func (h *handler) getCommits(ctx context.Context, call *mcp.CallToolRequest, in 
 	if colErr != nil {
 		if len(result.Commits) > 0 || len(result.Skipped) > 0 {
 			md := render.Markdown(result)
-			return &mcp.CallToolResult{
-				IsError: true,
-				Content: []mcp.Content{&mcp.TextContent{Text: md + "\nQuery stopped: " + colErr.Error()}},
-			}, result, nil
+			return toolResult(md+"\nQuery stopped: "+colErr.Error(), result, true), result, nil
 		}
 		return nil, model.Result{}, colErr
 	}
 
-	md := render.Markdown(result)
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{&mcp.TextContent{Text: md}},
-	}, result, nil
+	return toolResult(render.Markdown(result), result, false), result, nil
+}
+
+// toolResult builds a tool result that carries text and, when the query failed
+// after gathering evidence, the structured partial result too.
+//
+// Since v1.9 the go-sdk drops a handler's typed output when IsError is set, so
+// a failed result has to attach its own structured content or callers lose the
+// evidence. On success the SDK fills the field from the typed output after
+// validating it against the tool's schema, so it is left unset here.
+func toolResult(text string, out any, failed bool) *mcp.CallToolResult {
+	res := &mcp.CallToolResult{
+		IsError: failed,
+		Content: []mcp.Content{&mcp.TextContent{Text: text}},
+	}
+	if failed {
+		res.StructuredContent = out
+	}
+	return res
 }
 
 // errorResult reports a tool-level error back to the agent as text so it can
-// self-correct, rather than surfacing a protocol error.
+// self-correct, rather than surfacing a protocol error. It carries no structured
+// content: there is no evidence to report, and an empty result would read as a
+// query that found nothing.
 func errorResult(err error) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		IsError: true,
