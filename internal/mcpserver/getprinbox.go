@@ -56,5 +56,5 @@ func (h *handler) getPRInbox(ctx context.Context, call *mcp.CallToolRequest, in 
 	if out.SchemaVersion == "" {
 		return nil, out, err
 	}
-	return &mcp.CallToolResult{IsError: err != nil, Content: []mcp.Content{&mcp.TextContent{Text: render.PRInboxMarkdown(out)}}}, out, nil
+	return toolResult(render.PRInboxMarkdown(out), out, err != nil), out, nil
 }
